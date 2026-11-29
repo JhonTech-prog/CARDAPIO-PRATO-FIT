@@ -37,7 +37,8 @@ export class ErpApiError extends Error {
   }
 }
 
-const ERP_API_URL = (import.meta.env.VITE_ERP_API_URL || '').replace(/\/$/, '');
+const ERP_API_URL = (import.meta.env.VITE_ERP_API_URL || '').trim().replace(/\/$/, '');
+export const isErpConfigured = Boolean(ERP_API_URL);
 
 const getErpUrl = (path: string) => {
   if (!ERP_API_URL) {

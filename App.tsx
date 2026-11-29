@@ -2,7 +2,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { APP_NAME, MENU_ITEMS } from './constants';
 import { MenuItem, CartItem, KitDefinition } from './types';
-import { erpService } from './services/erpService';
+import { erpService, isErpConfigured } from './services/erpService';
 import MenuCard from './components/MenuCard';
 import CartSheet from './components/CartSheet';
 import KitSelector from './components/KitSelector';
@@ -32,6 +32,11 @@ const STATUS_OFERTAS_PADRAO: Record<string, boolean> = {
   [KIT_20.id]: KIT_20.ativo,
   ...Object.fromEntries(PRATOS_PARA_KIT_20.map((prato) => [prato.id, prato.ativo])),
   ...Object.fromEntries(PRATOS_QUENTES.map((prato) => [prato.id, prato.ativo])),
+};
+
+const getLocalMenuItems = (): MenuItem[] => {
+  const adminSettings = loadAdminSettings();
+  return mergeSavedMenuItems(MENU_ITEMS, adminSettings.menuItems, adminSettings.excludedMenuIds);
 };
 
 const App: React.FC = () => {
@@ -71,7 +76,7 @@ const App: React.FC = () => {
   const [adminLoginError, setAdminLoginError] = useState('');
   const [adminSessionToken, setAdminSessionToken] = useState('');
   const [isCustomerAccountOpen, setIsCustomerAccountOpen] = useState(false);
-  const [menuItems, setMenuItems] = useState<MenuItem[]>([]);
+  const [menuItems, setMenuItems] = useState<MenuItem[]>(getLocalMenuItems);
   const [selectedKit, setSelectedKit] = useState<KitDefinition | null>(null);
   const [cartItems, setCartItems] = useState<CartItem[]>([]);
   const [offerCartItems, setOfferCartItems] = useState<CartItem[]>([]);
@@ -95,21 +100,30 @@ const App: React.FC = () => {
     return window.location.pathname.startsWith('/receipt');
   }, []);
   const [isLoadingData, setIsLoadingData] = useState(true);
-  const [menuLoadError, setMenuLoadError] = useState('');
+  const [isUsingLocalMenu, setIsUsingLocalMenu] = useState(false);
   const [storeStatus, setStoreStatus] = useState<StoreStatus>(loadStoreStatus);
+
+  const useLocalMenuFallback = () => {
+    setMenuItems(getLocalMenuItems());
+    setIsUsingLocalMenu(true);
+    console.warn('ERP indisponível, usando cardápio local');
+  };
 
   const loadMenu = async () => {
     setIsLoadingData(true);
-    setMenuLoadError('');
 
     try {
+      if (!isErpConfigured) {
+        useLocalMenuFallback();
+        return;
+      }
+
       const onlineItems = await erpService.getOnlineMenu();
       const adminSettings = loadAdminSettings();
       setMenuItems(mergeSavedMenuItems(onlineItems, adminSettings.menuItems, adminSettings.excludedMenuIds));
-    } catch (error) {
-      console.error('Erro ao carregar cardápio do ERP:', error);
-      setMenuItems([]);
-      setMenuLoadError(error instanceof Error ? error.message : 'Não foi possível carregar o cardápio.');
+      setIsUsingLocalMenu(false);
+    } catch {
+      useLocalMenuFallback();
     } finally {
       setIsLoadingData(false);
     }
@@ -266,20 +280,6 @@ const App: React.FC = () => {
     );
   }
 
-  if (menuLoadError && showFullMenu) {
-    return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-white p-6 text-center">
-        <div className="max-w-md rounded-3xl border border-red-200 bg-red-50 p-8">
-          <h1 className="text-xl font-black text-red-800">Não foi possível carregar o cardápio</h1>
-          <p className="mt-3 text-sm text-red-700">{menuLoadError}</p>
-          <button onClick={() => void loadMenu()} className="mt-6 rounded-xl bg-emerald-600 px-5 py-3 text-sm font-black uppercase tracking-wider text-white hover:bg-emerald-700">
-            Tentar novamente
-          </button>
-        </div>
-      </div>
-    );
-  }
-
   if (isReceiptRoute) {
     return <ReceiptPage />;
   }
@@ -397,6 +397,12 @@ const App: React.FC = () => {
             </div>
           </div>
         </header>
+      )}
+
+      {isUsingLocalMenu && (
+        <div role="status" className="mx-auto mt-3 rounded-full bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800">
+          Cardápio local
+        </div>
       )}
 
       <main className={`flex-1 ${showFullMenu && selectedKit ? 'max-w-7xl mx-auto w-full px-4 pt-6' : ''}`}>

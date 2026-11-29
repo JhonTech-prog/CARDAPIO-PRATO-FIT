@@ -3,7 +3,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { X, MessageCircle, AlertCircle, Search, Loader2, Store, Bike, CreditCard, Copy, CheckCircle } from 'lucide-react';
 import { CartItem, KitDefinition } from '../types';
 import { DELIVERY_ZONES, PICKUP_INFO } from '../constants';
-import { erpService, StockReservation } from '../services/erpService';
+import { ErpApiError, erpService, isErpConfigured, StockReservation } from '../services/erpService';
 import { HORARIO_ALMOCO, PRATOS_QUENTES } from '../data/ofertas';
 import { loadMercadoPagoSdk, tokenizeCard } from '../services/mercadoPagoSdk';
 import PinInput from './PinInput';
@@ -673,16 +673,24 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
         setCpf('');
       }
 
-      if (!isOfferCheckout) {
-        reservation = await erpService.createReservation(
-          items.map(item => ({
-            externalProductId: item.externalProductId,
-            quantity: item.quantity
-          })),
-          name.trim(),
-          crypto.randomUUID()
-        );
-        setStockReservation(reservation);
+      if (!isOfferCheckout && isErpConfigured) {
+        try {
+          reservation = await erpService.createReservation(
+            items.map(item => ({
+              externalProductId: item.externalProductId,
+              quantity: item.quantity
+            })),
+            name.trim(),
+            crypto.randomUUID()
+          );
+          setStockReservation(reservation);
+        } catch (error) {
+          if (!(error instanceof ErpApiError)
+            || (error.status !== undefined && error.status < 500)) {
+            throw error;
+          }
+          console.warn('ERP indisponível, usando cardápio local');
+        }
       }
 
       const receiptPayload = createReceiptPayload(reservation);
