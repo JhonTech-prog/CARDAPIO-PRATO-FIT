@@ -22,3 +22,9 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Chaves e configurações locais; manter apenas exemplos sem credenciais versionados.
+.env
+.env.*
+!.env.example
+!**/.env.example

@@ -24,3 +24,32 @@ View your app in AI Studio: https://ai.studio/apps/drive/1-tHUdx4mxIdEbUo9Lrd6Zt
    `VITE_ERP_API_URL` is required and must point to PRATOFIT-ADMIN. The public menu uses `GET /api/online-menu`; checkout reserves stock through `POST /api/online-orders/reservations` before opening WhatsApp. The cardápio does not confirm a reservation automatically: payment confirmation must be handled by the ERP through `POST /api/online-orders/:reservationId/confirm`. The ERP must allow this frontend origin through CORS.
 4. Run the app:
    `npm run dev`
+
+## Test payments with Mercado Pago
+
+The repository root `.env` must contain the test keys you provide:
+
+```env
+MP_PUBLIC_KEY=[COLOQUE_SUA_PUBLIC_KEY_DE_TESTE_AQUI]
+MP_ACCESS_TOKEN=[COLOQUE_SEU_ACCESS_TOKEN_DE_TESTE_AQUI]
+```
+
+Only the public key is exposed to Vite. The access token is read by `server/index.js` and must never be prefixed with `VITE_`. The `.env` files are ignored by Git.
+
+Run the backend from the repository root in one terminal (it loads the root `.env` and `server/.env`):
+
+```bash
+node server/index.js
+```
+
+Then start Vite in another terminal with `npm run dev`. In development, `/api` is proxied to the backend on port `3001`; the ERP still needs its `VITE_ERP_API_URL` configured in `.env.local`.
+
+Use Mercado Pago **test seller credentials** and a **test buyer account**. To test Pix, create an order, display the generated QR/copy-and-paste code, and complete the test payment with the buyer account. To test cards, use the test card data and expected payment status from the Mercado Pago Developers panel; never use real card details in sandbox. The checkout polls payment status every five seconds and only enables the WhatsApp confirmation after approval.
+
+## Customer profiles and access protection
+
+Customer PINs are four digits and are stored only as bcrypt hashes in MongoDB. After three incorrect attempts in five minutes, access is blocked for five minutes. PIN creation is tied to an approved first payment or an authenticated customer session. PIN recovery sends a short-lived code to the registered email through Resend; configure `CUSTOMER_AUTH_SECRET`, `RESEND_API_KEY`, and `CUSTOMER_OTP_FROM_EMAIL` in `server/.env` (see [server/.env.example](server/.env.example)); the sender address must be verified with Resend.
+
+The browser never stores the PIN. A trusted device keeps the customer profile locally; a successful PIN login can also cache only the card brand and last four digits. MongoDB may store those same masked card details after an approved card payment. The full card number, expiry, CVV, CPF, and card token are never stored. The CVV remains mandatory on every purchase. When the backend or Resend is unavailable, the browser-local profile remains available, but PIN verification and recovery require the backend.
+
+Admin login and the customer list are validated by the backend. Set `ADMIN_PASSWORD` (at least 6 characters) in `server/.env`; do not put it in frontend environment variables. `ADMIN_SESSION_SECRET` is optional: if missing or shorter than 32 characters, the backend generates a random secret for that server session. This invalidates admin sessions when the backend restarts; set a random secret of at least 32 characters to keep sessions valid across restarts.

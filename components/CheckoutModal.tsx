@@ -1,36 +1,113 @@
 
-import React, { useState, useEffect } from 'react';
-import { X, MessageCircle, AlertCircle, MapPin, Search, Loader2, Store, Bike, Clock, CreditCard } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { X, MessageCircle, AlertCircle, Search, Loader2, Store, Bike, CreditCard, Copy, CheckCircle } from 'lucide-react';
 import { CartItem, KitDefinition } from '../types';
 import { DELIVERY_ZONES, PICKUP_INFO } from '../constants';
 import { erpService, StockReservation } from '../services/erpService';
+import { HORARIO_ALMOCO, PRATOS_QUENTES } from '../data/ofertas';
+import { loadMercadoPagoSdk, tokenizeCard } from '../services/mercadoPagoSdk';
+import PinInput from './PinInput';
+import {
+  authorizeCustomerDevice,
+  clearCustomerSession,
+  clearLocalCustomer,
+  CustomerProfile,
+  createCustomerPin,
+  getCustomerSession,
+  isObviousPin,
+  loadLocalCustomer,
+  loadLocalSavedCard,
+  requestPinReset,
+  resetCustomerPin,
+  SavedCard,
+  saveCustomer,
+  saveLocalCustomer,
+  saveLocalSavedCard,
+  verifyCustomerPin,
+} from '../services/customerService';
 
 interface CheckoutModalProps {
   isOpen: boolean;
   onClose: () => void;
   items: CartItem[];
   selectedKit: KitDefinition | null;
+  isOfferCheckout?: boolean;
+  freeDelivery?: boolean;
 }
 
 type FulfillmentType = 'delivery' | 'pickup';
+type PaymentMethod = 'mp-pix' | 'card' | 'manual';
+type PaymentStatus = 'idle' | 'pending' | 'approved' | 'rejected';
 
-const API_URL = import.meta.env.VITE_API_URL || window.location.origin;
+const API_URL = import.meta.env.DEV ? window.location.origin : import.meta.env.VITE_API_URL || window.location.origin;
+const MP_PUBLIC_KEY = import.meta.env.VITE_MP_PUBLIC_KEY || import.meta.env.MP_PUBLIC_KEY || '';
 
-const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, selectedKit }) => {
+interface PaymentResponse {
+  payment_id: string | number;
+  status: PaymentStatus;
+  status_detail?: string;
+  qr_code?: string;
+  qr_code_base64?: string;
+}
+
+interface ApiErrorResponse {
+  error?: string;
+}
+
+const readApiResponse = async <T,>(response: Response): Promise<T> => {
+  let payload: T & ApiErrorResponse;
+  try {
+    payload = await response.json() as T & ApiErrorResponse;
+  } catch {
+    throw new Error('O servidor retornou uma resposta inválida.');
+  }
+  if (!response.ok) {
+    throw new Error(payload.error || `A solicitação falhou (${response.status}).`);
+  }
+  return payload;
+};
+
+const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, selectedKit, isOfferCheckout = false, freeDelivery = false }) => {
   const [fulfillmentType, setFulfillmentType] = useState<FulfillmentType>('delivery');
   const [name, setName] = useState('');
   const [cep, setCep] = useState('');
   const [address, setAddress] = useState('');
   const [number, setNumber] = useState('');
+  const [city, setCity] = useState('');
+  const [complement, setComplement] = useState('');
+  const [reference, setReference] = useState('');
   const [selectedNeighborhood, setSelectedNeighborhood] = useState('');
   const [deliveryFee, setDeliveryFee] = useState(0);
-  const [paymentMethod, setPaymentMethod] = useState<'link' | 'pix'>('pix');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('mp-pix');
+  const [whatsapp, setWhatsapp] = useState('');
+  const [email, setEmail] = useState('');
+  const [cardNumber, setCardNumber] = useState('');
+  const [cardholderName, setCardholderName] = useState('');
+  const [expirationMonth, setExpirationMonth] = useState('');
+  const [expirationYear, setExpirationYear] = useState('');
+  // NUNCA SALVAR DADOS DO CARTÃO - CVV SEMPRE OBRIGATÓRIO
+  // Somente bandeira e últimos 4 dígitos podem ser guardados após aprovação.
+  const [securityCode, setSecurityCode] = useState('');
+  const [cpf, setCpf] = useState('');
+  const [installments, setInstallments] = useState(1);
+  const [sdkReady, setSdkReady] = useState(false);
+  const [cardError, setCardError] = useState('');
+  const [paymentId, setPaymentId] = useState('');
+  const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>('idle');
+  const [paymentStatusDetail, setPaymentStatusDetail] = useState('');
+  const [pixCode, setPixCode] = useState('');
+  const [pixQrCode, setPixQrCode] = useState('');
+  const [orderCode, setOrderCode] = useState('');
+  const [orderSent, setOrderSent] = useState(false);
+  const [paymentPollError, setPaymentPollError] = useState('');
   const [observation, setObservation] = useState('');
   const [pickupTime, setPickupTime] = useState('');
   const [isLoadingCep, setIsLoadingCep] = useState(false);
   
   const [errors, setErrors] = useState({ 
       name: false, 
+      whatsapp: false,
+      email: false,
       address: false, 
       neighborhood: false, 
       cep: false, 
@@ -38,14 +115,132 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
       pickupTime: false
   });
   const [receiptLink, setReceiptLink] = useState('');
-  const [orderSent, setOrderSent] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [reservationError, setReservationError] = useState('');
+  const [stockReservation, setStockReservation] = useState<StockReservation | null>(null);
+  const [saveCustomerForNext, setSaveCustomerForNext] = useState(true);
+  const [customerLookupMessage, setCustomerLookupMessage] = useState('');
+  const [customerLookupFound, setCustomerLookupFound] = useState(false);
+  const [customerPinMode, setCustomerPinMode] = useState<'login' | 'create'>('login');
+  const [customerPin, setCustomerPin] = useState('');
+  const [newCustomerPin, setNewCustomerPin] = useState('');
+  const [confirmCustomerPin, setConfirmCustomerPin] = useState('');
+  const [customerPinError, setCustomerPinError] = useState('');
+  const [customerPinLoading, setCustomerPinLoading] = useState(false);
+  const [forgotPinMode, setForgotPinMode] = useState(false);
+  const [pinResetCode, setPinResetCode] = useState('');
+  const [pinResetRequested, setPinResetRequested] = useState(false);
+  const [pinResetNewPin, setPinResetNewPin] = useState('');
+  const [pinResetConfirmPin, setPinResetConfirmPin] = useState('');
+  const [savedCard, setSavedCard] = useState<SavedCard | null>(null);
+  const [customerSaveMessage, setCustomerSaveMessage] = useState('');
+  const [customerSaveError, setCustomerSaveError] = useState('');
+  const lastLookupWhatsapp = useRef('');
+  const customerPhoneForFields = useRef('');
+  const savedCustomerOrderCode = useRef('');
+  const nameInputRef = useRef<HTMLInputElement>(null);
+
+  const clearCustomerFields = () => {
+    setName('');
+    setEmail('');
+    setCep('');
+    setAddress('');
+    setNumber('');
+    setCity('');
+    setComplement('');
+    setReference('');
+    setSelectedNeighborhood('');
+    setDeliveryFee(0);
+    customerPhoneForFields.current = '';
+  };
+
+  const applyCustomerProfile = (profile: CustomerProfile) => {
+    const phone = profile.whatsapp.replace(/\D/g, '');
+    setWhatsapp(phone);
+    setName(profile.nome);
+    setEmail(profile.email);
+    setAddress(profile.endereco.rua);
+    setNumber(profile.endereco.numero);
+    setSelectedNeighborhood(profile.endereco.bairro);
+    setCity(profile.endereco.cidade);
+    setCep(profile.endereco.cep);
+    setComplement(profile.endereco.complemento);
+    setReference(profile.endereco.referencia);
+    customerPhoneForFields.current = phone;
+    lastLookupWhatsapp.current = phone;
+  };
+
+  const getCheckoutCustomerProfile = (): CustomerProfile => ({
+    nome: name.trim(),
+    whatsapp: whatsapp.replace(/\D/g, ''),
+    email: email.trim(),
+    endereco: {
+      rua: address.trim(),
+      numero: number.trim(),
+      bairro: selectedNeighborhood.trim(),
+      cidade: city.trim(),
+      cep: cep.trim(),
+      complemento: complement.trim(),
+      referencia: reference.trim(),
+    },
+  });
+
+  const persistCustomerForOrder = async (currentOrderCode: string, currentPaymentId?: string) => {
+    if (!saveCustomerForNext) return;
+    const profile = getCheckoutCustomerProfile();
+    try {
+      saveLocalCustomer(profile);
+      setCustomerSaveError('');
+    } catch (error) {
+      console.error('Não foi possível salvar a cópia local dos dados do cliente:', error);
+      setCustomerSaveError('Não foi possível salvar os dados neste navegador.');
+      return;
+    }
+
+    try {
+      const saveResult = await saveCustomer(profile, {
+        accessToken: getCustomerSession(profile.whatsapp),
+        orderCode: currentOrderCode,
+        paymentId: currentPaymentId,
+      });
+      saveLocalSavedCard(saveResult.savedCard);
+      if (customerPinMode === 'create' && newCustomerPin.length === 4) {
+        if (!currentPaymentId) {
+          setCustomerSaveMessage('Os dados foram salvos neste navegador. O PIN será cadastrado no servidor após um pagamento aprovado.');
+        } else {
+          await createCustomerPin(profile.whatsapp, newCustomerPin, {
+            accessToken: getCustomerSession(profile.whatsapp),
+            orderCode: currentOrderCode,
+            paymentId: currentPaymentId,
+          });
+          authorizeCustomerDevice(profile.whatsapp);
+          setCustomerSaveMessage('Seus dados e PIN foram salvos para a próxima compra.');
+          setNewCustomerPin('');
+          setConfirmCustomerPin('');
+          setCustomerPinMode('login');
+        }
+      } else {
+        setCustomerSaveMessage(saveResult.profileUpdated
+          ? 'Seus dados foram salvos para a próxima compra.'
+          : 'A compra foi registrada. Entre com seu PIN ou recupere-o para sincronizar alterações do cadastro.');
+      }
+      setCustomerSaveError('');
+    } catch (error) {
+      console.error('Não foi possível sincronizar os dados do cliente:', error);
+      setCustomerSaveError(error instanceof Error
+        ? `${error.message} A cópia deste navegador foi mantida.`
+        : 'Não foi possível sincronizar com o servidor. A cópia deste navegador foi mantida.');
+    }
+  };
 
   useEffect(() => {
       if (fulfillmentType === 'pickup') {
           setDeliveryFee(0);
       } else if (selectedNeighborhood) {
+            if (freeDelivery) {
+              setDeliveryFee(0);
+              return;
+            }
             let price = 0;
             for (const zone of DELIVERY_ZONES) {
                 if (zone.neighborhoods.includes(selectedNeighborhood)) {
@@ -55,15 +250,141 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
             }
             setDeliveryFee(price);
       }
-  }, [fulfillmentType, selectedNeighborhood]);
+  }, [fulfillmentType, selectedNeighborhood, freeDelivery]);
 
   useEffect(() => {
-    if (isOpen) {
+    if (isOpen && paymentStatus !== 'pending') {
       setReceiptLink('');
       setOrderSent(false);
       setReservationError('');
+      setPaymentMethod('mp-pix');
+      setPaymentId('');
+      setPaymentStatus('idle');
+      setPaymentStatusDetail('');
+      setPixCode('');
+      setPixQrCode('');
+      setOrderCode('');
+      setStockReservation(null);
+      setCardError('');
+      setPaymentPollError('');
+      setName('');
+      setWhatsapp('');
+      setEmail('');
+      setCep('');
+      setAddress('');
+      setNumber('');
+      setCity('');
+      setComplement('');
+      setReference('');
+      setSelectedNeighborhood('');
+      setDeliveryFee(0);
+      setSaveCustomerForNext(true);
+      setCustomerLookupMessage('');
+      setCustomerLookupFound(false);
+      setCustomerPinMode('login');
+      setCustomerPin('');
+      setNewCustomerPin('');
+      setConfirmCustomerPin('');
+      setCustomerPinError('');
+      setCustomerPinLoading(false);
+      setForgotPinMode(false);
+      setPinResetCode('');
+      setPinResetRequested(false);
+      setPinResetNewPin('');
+      setPinResetConfirmPin('');
+      setSavedCard(null);
+      setCustomerSaveMessage('');
+      setCustomerSaveError('');
+      lastLookupWhatsapp.current = '';
+      customerPhoneForFields.current = '';
+      savedCustomerOrderCode.current = '';
+      setCardNumber('');
+      setCardholderName('');
+      setExpirationMonth('');
+      setExpirationYear('');
+      setSecurityCode('');
+      setCpf('');
     }
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || paymentMethod !== 'card') return;
+    if (!MP_PUBLIC_KEY || MP_PUBLIC_KEY.startsWith('[COLOQUE_')) {
+      setCardError('Configure MP_PUBLIC_KEY no arquivo .env para habilitar o cartão.');
+      setSdkReady(false);
+      console.log('SDK Mercado Pago carregado: false');
+      return;
+    }
+
+    let active = true;
+    setSdkReady(false);
+    setCardError('');
+    console.log('SDK Mercado Pago carregado: false');
+    loadMercadoPagoSdk()
+      .then(() => {
+        if (active) {
+          setSdkReady(true);
+          console.log('SDK Mercado Pago carregado: true');
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setSdkReady(false);
+          setCardError(error instanceof Error ? error.message : 'Não foi possível carregar o SDK.');
+          console.log('SDK Mercado Pago carregado: false');
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [isOpen, paymentMethod]);
+
+  useEffect(() => {
+    if (!isOpen || !paymentId || paymentStatus !== 'pending') return;
+    let active = true;
+    let timer: number;
+
+    const checkPayment = async () => {
+      try {
+        const response = await fetch(`${API_URL}/api/pagamento/status/${encodeURIComponent(paymentId)}`);
+        const status = await readApiResponse<PaymentResponse>(response);
+        if (!active) return;
+        setPaymentStatus(status.status);
+        setPaymentStatusDetail(status.status_detail ?? '');
+        setPaymentPollError('');
+      } catch (error) {
+        if (active) {
+          console.error('Erro ao verificar o pagamento:', error);
+          setPaymentPollError(error instanceof Error ? error.message : 'Não foi possível verificar o pagamento.');
+        }
+      } finally {
+        if (active) timer = window.setTimeout(checkPayment, 5000);
+      }
+    };
+
+    timer = window.setTimeout(checkPayment, 5000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [isOpen, paymentId, paymentStatus]);
+
+  useEffect(() => {
+    if (paymentStatus !== 'rejected' || !stockReservation) return;
+    erpService.cancelReservation(stockReservation.reservationId)
+      .catch((error: unknown) => {
+        console.error('Não foi possível cancelar a reserva após pagamento recusado:', error);
+      });
+  }, [paymentStatus, stockReservation]);
+
+  useEffect(() => {
+    if (!isOpen || paymentStatus !== 'approved' || paymentMethod === 'manual'
+      || !saveCustomerForNext || !orderCode || !paymentId
+      || savedCustomerOrderCode.current === orderCode) return;
+    savedCustomerOrderCode.current = orderCode;
+    void persistCustomerForOrder(orderCode, paymentId);
+  }, [isOpen, paymentStatus, paymentMethod, saveCustomerForNext, orderCode, paymentId]);
 
   const normalizeText = (text: string) => {
     return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
@@ -86,6 +407,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
         }
 
         setAddress(data.logradouro);
+        setCity(data.localidade ?? '');
         const apiNeighborhood = normalizeText(data.bairro);
         let neighborhoodFound = false;
 
@@ -93,7 +415,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
             const match = zone.neighborhoods.find(nb => normalizeText(nb) === apiNeighborhood);
             if (match) {
                 setSelectedNeighborhood(match);
-                setDeliveryFee(zone.price);
+                setDeliveryFee(freeDelivery ? 0 : zone.price);
                 neighborhoodFound = true;
                 break;
             }
@@ -106,7 +428,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
                 );
                 if (match) {
                     setSelectedNeighborhood(match);
-                    setDeliveryFee(zone.price);
+                    setDeliveryFee(freeDelivery ? 0 : zone.price);
                     neighborhoodFound = true;
                     break;
                 }
@@ -131,7 +453,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
     let price = 0;
     for (const zone of DELIVERY_ZONES) {
       if (zone.neighborhoods.includes(neighborhoodName)) {
-        price = zone.price;
+        price = freeDelivery ? 0 : zone.price;
         break;
       }
     }
@@ -145,34 +467,138 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
     : PICKUP_INFO.address;
 
   const totalPrice = selectedKit.price + deliveryFee;
-  const lowStockItems = items.filter(item => item.stock < 5);
+  const lowStockItems = isOfferCheckout ? [] : items.filter(item => item.stock < 5);
   const hasLowStockItems = lowStockItems.length > 0;
 
-  const createReceiptPayload = (reservation: StockReservation) => ({
+  const createReceiptPayload = (reservation: StockReservation | null) => ({
     orderCode: `PF${Date.now()}`,
     date: new Date().toISOString(),
     customerName: name,
+    customerWhatsapp: whatsapp.replace(/\D/g, ''),
+    customerEmail: email.trim(),
     fulfillmentType,
     cep,
     address,
     number,
     neighborhood: selectedNeighborhood,
+    city,
+    complement,
+    reference,
     pickupTime,
-    items: items.map(item => ({ title: item.title, quantity: item.quantity })),
+    items: items.map(item => ({ title: item.title, quantity: item.quantity, details: item.isOffer ? item.description : undefined })),
     selectedKitName: selectedKit.name,
     selectedKitPrice: selectedKit.price,
     deliveryFee,
     totalPrice,
-    paymentMethod,
+    paymentMethod: paymentMethod === 'manual' ? 'link' : paymentMethod === 'card' ? 'mercado_pago_credito' : 'pix',
     observation,
+    orderAlert: items.map(item => item.orderAlert).filter((alert): alert is string => Boolean(alert)).join('\n'),
     lowStockWarning: hasLowStockItems,
-    reservationId: reservation.reservationId,
-    reservationExpiresAt: reservation.expiresAt,
+    reservationId: reservation?.reservationId,
+    reservationExpiresAt: reservation?.expiresAt,
   });
 
+  const buildWhatsAppMessage = (code: string, receipt: string, reservation: StockReservation | null) => {
+    let message = `*NOVO PEDIDO - PRATOFIT* 🥗\n\n`;
+    message += `*Pedido:* ${code}\n`;
+    if (reservation) {
+      message += `*Reserva ERP:* ${reservation.reservationId}\n`;
+      message += `*Reserva válida até:* ${new Date(reservation.expiresAt).toLocaleString('pt-BR')}\n`;
+    }
+    message += `*Cliente:* ${name}\n*WhatsApp:* ${whatsapp}\n`;
+
+    if (fulfillmentType === 'delivery') {
+      message += `*MODO:* ENTREGA 🛵\n`;
+      message += `*Endereço:* ${deliveryAddress}\n`;
+      message += `*CEP:* ${cep}\n`;
+      if (city) message += `*Cidade:* ${city}\n`;
+      if (complement) message += `*Complemento:* ${complement}\n`;
+      if (reference) message += `*Referência:* ${reference}\n`;
+      message += freeDelivery
+        ? `*Bairro:* ${selectedNeighborhood} (ENTREGA GRÁTIS)\n`
+        : `*Bairro:* ${selectedNeighborhood} (+${deliveryFee.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })})\n`;
+    } else {
+      message += `*MODO:* RETIRADA NA LOJA 🛍️\n`;
+      message += `*Horário de Retirada:* ${pickupTime}\n`;
+    }
+
+    if (observation) message += `*Obs:* ${observation}\n`;
+    items.forEach((item) => {
+      if (item.orderAlert) message += `*ALERTA:* ${item.orderAlert}\n`;
+    });
+    message += `--------------------------------\n`;
+    message += `*Plano:* ${selectedKit?.name}\n`;
+    message += `*Itens:* ${selectedKit?.price.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}\n`;
+    if (fulfillmentType === 'delivery') {
+      message += `*Taxa:* ${deliveryFee.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}\n`;
+    }
+    message += `*TOTAL:* ${totalPrice.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}\n`;
+    if (hasLowStockItems) {
+      message += `*ATENÇÃO:* Alguns itens estão com estoque baixo (menos de 5 unidades). Pode ocorrer falta se outro cliente comprar antes de você.\n`;
+    }
+    message += `--------------------------------\n`;
+    items.forEach((item) => {
+      message += `• ${item.quantity}x ${item.title}\n`;
+      if (item.isOffer && item.description) {
+        item.description.split('\n').forEach((detail) => { message += `   - ${detail}\n`; });
+      }
+    });
+    message += `--------------------------------\n`;
+    message += `*CUPOM PARA LOJA:* ${receipt}\n`;
+    if (paymentMethod === 'mp-pix') message += '✅ *PAGAMENTO PIX APROVADO*';
+    else if (paymentMethod === 'card') message += '✅ *PAGAMENTO COM CARTÃO APROVADO*';
+    else message += '💬 *PAGAMENTO A COMBINAR PELO WHATSAPP*';
+    return message;
+  };
+
+  const sendOrderToWhatsApp = () => {
+    if (!orderCode || !receiptLink) return;
+    if (paymentMethod !== 'manual' && paymentStatus !== 'approved') return;
+    if (paymentMethod === 'manual' && saveCustomerForNext
+      && savedCustomerOrderCode.current !== orderCode) {
+      savedCustomerOrderCode.current = orderCode;
+      void persistCustomerForOrder(orderCode);
+    }
+    const message = buildWhatsAppMessage(orderCode, receiptLink, stockReservation);
+    window.open(`https://wa.me/5583988109997?text=${encodeURIComponent(message)}`, '_blank', 'noopener,noreferrer');
+  };
+
+  const choosePaymentMethod = (method: PaymentMethod) => {
+    if (isSending || paymentStatus === 'pending' || paymentStatus === 'approved' || orderSent) return;
+    setPaymentMethod(method);
+    if (method === 'card') setSdkReady(false);
+    setPaymentId('');
+    setPaymentStatus('idle');
+    setPaymentStatusDetail('');
+    setPixCode('');
+    setPixQrCode('');
+    setPaymentPollError('');
+    setOrderCode('');
+    setReceiptLink('');
+  };
+
   const handleFinishOrder = async () => {
+    const hasHotDish = isOfferCheckout && items.some((item) => PRATOS_QUENTES.some((prato) => prato.id === item.id));
+    if (hasHotDish) {
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: HORARIO_ALMOCO.fusoHorario,
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+      }).formatToParts(new Date());
+      const hour = Number(parts.find((part) => part.type === 'hour')?.value ?? 0);
+      const minute = Number(parts.find((part) => part.type === 'minute')?.value ?? 0);
+      const currentMinutes = hour * 60 + minute;
+      if (currentMinutes < HORARIO_ALMOCO.inicio * 60 || currentMinutes >= HORARIO_ALMOCO.fim * 60) {
+        setReservationError('Pratos quentes só podem ser pedidos das 10h às 14h (horário de Brasília).');
+        return;
+      }
+    }
+
     const newErrors = {
       name: !name.trim() || name.trim().split(' ').length < 2,
+      whatsapp: whatsapp.replace(/\D/g, '').length < 10,
+      email: !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()),
       address: fulfillmentType === 'delivery' ? !address.trim() : false,
       number: fulfillmentType === 'delivery' ? !number.trim() : false,
       neighborhood: fulfillmentType === 'delivery' ? !selectedNeighborhood : false,
@@ -183,19 +609,81 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
     setErrors(newErrors);
     if (Object.values(newErrors).some(Boolean)) return;
 
+    if (saveCustomerForNext && !customerLookupFound && customerPinMode === 'create'
+      && (newCustomerPin.length !== 4 || newCustomerPin !== confirmCustomerPin)) {
+      setCustomerPinError('Crie e repita o mesmo PIN de 4 dígitos para continuar.');
+      return;
+    }
+
+    if (paymentMethod === 'card') {
+      const cardDigits = cardNumber.replace(/\D/g, '');
+      const cpfDigits = cpf.replace(/\D/g, '');
+      const month = Number(expirationMonth);
+      const year = Number(expirationYear);
+      const now = new Date();
+      const currentYear = now.getFullYear();
+      const currentMonth = now.getMonth() + 1;
+      if (!sdkReady || !MP_PUBLIC_KEY) {
+        setCardError('O pagamento com cartão não está configurado. Confira a chave pública do Mercado Pago.');
+        return;
+      }
+      if (cardDigits.length < 13 || cardDigits.length > 19 || !cardholderName.trim()
+        || month < 1 || month > 12 || year < currentYear || (year === currentYear && month < currentMonth)
+        || ![3, 4].includes(securityCode.replace(/\D/g, '').length) || cpfDigits.length !== 11) {
+        setCardError('Confira os dados do cartão, a validade e o CPF.');
+        return;
+      }
+    }
+
     setIsSending(true);
     setReservationError('');
+    setCardError('');
+    setPaymentPollError('');
+    setPaymentId('');
+    setPaymentStatus('idle');
+    setPaymentStatusDetail('');
+    setPixCode('');
+    setPixQrCode('');
+    setOrderCode('');
+    setReceiptLink('');
+    setOrderSent(false);
     let reservation: StockReservation | null = null;
+    let cardBin = '';
+    let paymentMethodId: string | undefined;
 
     try {
-      reservation = await erpService.createReservation(
-        items.map(item => ({
-          externalProductId: item.externalProductId,
-          quantity: item.quantity
-        })),
-        name.trim(),
-        crypto.randomUUID()
-      );
+      let cardToken: Awaited<ReturnType<typeof tokenizeCard>> | null = null;
+      if (paymentMethod === 'card') {
+        cardBin = cardNumber.replace(/\D/g, '').slice(0, 6);
+        cardToken = await tokenizeCard(MP_PUBLIC_KEY, {
+          cardNumber: cardNumber.replace(/\D/g, ''),
+          cardholderName: cardholderName.trim(),
+          cardExpirationMonth: expirationMonth.padStart(2, '0'),
+          cardExpirationYear: expirationYear,
+          securityCode: securityCode.replace(/\D/g, ''),
+          identificationType: 'CPF',
+          identificationNumber: cpf.replace(/\D/g, ''),
+        });
+        const sdkMethodId = cardToken.payment_method_id?.toLowerCase();
+        const binFallback = cardBin.startsWith('4') ? 'visa' : cardBin.startsWith('5') ? 'master' : undefined;
+        paymentMethodId = sdkMethodId === 'visa' || sdkMethodId === 'master' ? sdkMethodId : binFallback;
+        console.log('Bandeira detectada:', paymentMethodId || null);
+        setCardNumber('');
+        setSecurityCode('');
+        setCpf('');
+      }
+
+      if (!isOfferCheckout) {
+        reservation = await erpService.createReservation(
+          items.map(item => ({
+            externalProductId: item.externalProductId,
+            quantity: item.quantity
+          })),
+          name.trim(),
+          crypto.randomUUID()
+        );
+        setStockReservation(reservation);
+      }
 
       const receiptPayload = createReceiptPayload(reservation);
       const response = await fetch(`${API_URL}/api/orders`, {
@@ -203,72 +691,52 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(receiptPayload)
       });
+      const orderData = await readApiResponse<{ receiptLink: string; orderCode: string; orderId: string }>(response);
+      if (!orderData.receiptLink || !orderData.orderCode || !orderData.orderId) {
+        throw new Error('O servidor não retornou os dados do pedido.');
+      }
+      setReceiptLink(orderData.receiptLink);
+      setOrderCode(orderData.orderCode);
 
-      if (!response.ok) {
-        const errorBody = await response.text();
-        throw new Error(errorBody || 'Erro ao finalizar pedido');
+      if (paymentMethod === 'manual') {
+        setOrderSent(true);
+        return;
       }
 
-      const { receiptLink, orderCode } = await response.json();
-      setReceiptLink(receiptLink);
-
-      let message = `*NOVO PEDIDO - PRATOFIT* 🥗\n\n`;
-      message += `*Pedido:* ${orderCode}\n`;
-      message += `*Reserva ERP:* ${reservation.reservationId}\n`;
-      message += `*Reserva válida até:* ${new Date(reservation.expiresAt).toLocaleString('pt-BR')}\n`;
-      message += `*Cliente:* ${name}\n`;
-      
-      if (fulfillmentType === 'delivery') {
-          message += `*MODO:* ENTREGA 🛵\n`;
-          message += `*Endereço:* ${address}, Nº ${number}\n`;
-          message += `*CEP:* ${cep}\n`;
-          message += `*Bairro:* ${selectedNeighborhood} (+R$ ${deliveryFee.toFixed(2)})\n`;
-      } else {
-          message += `*MODO:* RETIRADA NA LOJA 🛍️\n`;
-          message += `*Horário de Retirada:* ${pickupTime}\n`;
-      }
-
-      if (observation) message += `*Obs:* ${observation}\n`;
-      message += `--------------------------------\n`;
-      message += `*Plano:* ${selectedKit.name}\n`;
-      message += `*Kit:* ${selectedKit.price.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}\n`;
-      if (fulfillmentType === 'delivery') message += `*Taxa:* ${deliveryFee.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}\n`;
-      message += `*TOTAL:* ${totalPrice.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}\n`;
-      if (hasLowStockItems) {
-        message += `*ATENÇÃO:* Alguns itens estão com estoque baixo (menos de 5 unidades). Pode ocorrer falta se outro cliente comprar antes de você.\n`;
-      }
-      message += `--------------------------------\n`;
-      items.forEach(item => { message += `• ${item.quantity}x ${item.title}\n`; });
-      message += `--------------------------------\n`;
-      message += `*CUPOM PARA LOJA:* ${receiptLink}\n`;
-      message += paymentMethod === 'link' ? `🔗 *LINK DE PAGAMENTO*` : `💠 *PIX*`;
-
-      const whatsappUrl = `https://wa.me/5583988109997?text=${encodeURIComponent(message)}`;
-      const receiptTab = window.open('about:blank', '_blank');
-      const whatsappTab = window.open('about:blank', '_blank');
-
-      if (receiptLink && receiptTab) {
-        try {
-          receiptTab.location.href = receiptLink;
-        } catch (err) {
-          console.warn('Falha ao redirecionar o cupom no tab existente', err);
-          window.open(receiptLink, '_blank');
+      const paymentOrder = {
+        ...receiptPayload,
+        orderId: orderData.orderId,
+        orderCode: orderData.orderCode,
+      };
+      const customer = { nome: name.trim(), whatsapp: whatsapp.replace(/\D/g, ''), email: email.trim() };
+      const paymentEndpoint = paymentMethod === 'mp-pix' ? 'pix' : 'cartao';
+      const paymentRequest = paymentMethod === 'mp-pix'
+        ? { pedido: paymentOrder, total: totalPrice, cliente: customer }
+        : {
+          pedido: paymentOrder,
+          total: totalPrice,
+          cliente: customer,
+          token_cartao: cardToken?.id,
+          payment_method_id: paymentMethodId,
+          parcelas: installments,
+        };
+      const paymentResponse = await fetch(`${API_URL}/api/pagamento/${paymentEndpoint}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(paymentRequest),
+      });
+      const payment = await readApiResponse<PaymentResponse>(paymentResponse);
+      if (!payment.payment_id) throw new Error('O Mercado Pago não retornou o identificador do pagamento.');
+      setPaymentId(String(payment.payment_id));
+      setPaymentStatus(payment.status);
+      setPaymentStatusDetail(payment.status_detail ?? '');
+      if (paymentMethod === 'mp-pix') {
+        if (!payment.qr_code || !payment.qr_code_base64) {
+          throw new Error('O Mercado Pago não retornou o QR Code do Pix.');
         }
-      } else if (receiptLink) {
-        window.open(receiptLink, '_blank');
+        setPixCode(payment.qr_code);
+        setPixQrCode(payment.qr_code_base64);
       }
-
-      if (whatsappTab) {
-        try {
-          whatsappTab.location.href = whatsappUrl;
-        } catch (err) {
-          console.warn('Falha ao redirecionar o WhatsApp no tab existente', err);
-          window.open(whatsappUrl, '_blank');
-        }
-      } else {
-        window.open(whatsappUrl, '_blank');
-      }
-      setOrderSent(true);
     } catch (err) {
       console.error('Erro ao finalizar pedido:', err);
       if (reservation) {
@@ -277,6 +745,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
         } catch (cancelError) {
           console.error('Erro ao cancelar reserva após falha do pedido:', cancelError);
         }
+        setStockReservation(null);
       }
 
       setReservationError(
@@ -289,12 +758,165 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
     }
   };
 
+  const handleWhatsappChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const digits = event.target.value.replace(/\D/g, '').slice(0, 13);
+    setWhatsapp(digits);
+    if (errors.whatsapp) setErrors((previous) => ({ ...previous, whatsapp: false }));
+
+    if (customerPhoneForFields.current && customerPhoneForFields.current !== digits) {
+      clearCustomerFields();
+      setCustomerLookupFound(false);
+      setCustomerLookupMessage('');
+      setCustomerPinMode('login');
+      setCustomerPin('');
+      setNewCustomerPin('');
+      setConfirmCustomerPin('');
+      setCustomerPinError('');
+      setForgotPinMode(false);
+      setPinResetCode('');
+      setPinResetRequested(false);
+      setPinResetNewPin('');
+      setPinResetConfirmPin('');
+      setSavedCard(null);
+    }
+
+    if (digits.length !== 11) {
+      if (lastLookupWhatsapp.current !== digits) {
+        lastLookupWhatsapp.current = '';
+        setCustomerLookupFound(false);
+        setCustomerLookupMessage('');
+        setCustomerPinError('');
+        setSavedCard(null);
+      }
+      return;
+    }
+    if (lastLookupWhatsapp.current === digits) return;
+
+    lastLookupWhatsapp.current = digits;
+    customerPhoneForFields.current = digits;
+    setCustomerPin('');
+    setNewCustomerPin('');
+    setConfirmCustomerPin('');
+    setCustomerPinError('');
+    setCustomerPinMode('login');
+    setForgotPinMode(false);
+    setPinResetCode('');
+    setPinResetRequested(false);
+    setPinResetNewPin('');
+    setPinResetConfirmPin('');
+    setSavedCard(null);
+    const localCustomer = loadLocalCustomer(digits);
+    if (localCustomer) {
+      applyCustomerProfile(localCustomer);
+      setCustomerLookupFound(true);
+      setSavedCard(loadLocalSavedCard());
+      setCustomerLookupMessage(`Olá, ${localCustomer.nome}! Seus dados foram preenchidos. Confere se está tudo certo?`);
+    } else {
+      setCustomerLookupFound(false);
+      setCustomerLookupMessage('Digite seu PIN para carregar um cadastro existente ou escolha criar um PIN para a primeira compra.');
+    }
+  };
+
+  const verifyPinAndLoadCustomer = async (pin: string) => {
+    setCustomerPinLoading(true);
+    setCustomerPinError('');
+    try {
+      const result = await verifyCustomerPin(whatsapp, pin);
+      applyCustomerProfile(result.customer);
+      saveLocalCustomer(result.customer);
+      setSavedCard(result.savedCard);
+      setCustomerLookupFound(true);
+      setCustomerPin('');
+      setCustomerPinMode('login');
+      setForgotPinMode(false);
+      setCustomerLookupMessage(`Olá, ${result.customer.nome}! Seus dados foram preenchidos. Confere se está tudo certo?`);
+    } catch (error) {
+      setCustomerPinError(error instanceof Error ? error.message : 'WhatsApp ou PIN inválido.');
+    } finally {
+      setCustomerPinLoading(false);
+    }
+  };
+
+  const requestForgotPinCode = async () => {
+    setCustomerPinLoading(true);
+    setCustomerPinError('');
+    try {
+      const result = await requestPinReset(whatsapp);
+      setPinResetRequested(true);
+      setCustomerLookupMessage(result.message);
+    } catch (error) {
+      setCustomerPinError(error instanceof Error ? error.message : 'Não foi possível solicitar a recuperação do PIN.');
+    } finally {
+      setCustomerPinLoading(false);
+    }
+  };
+
+  const resetForgottenPin = async () => {
+    setCustomerPinLoading(true);
+    setCustomerPinError('');
+    try {
+      if (pinResetNewPin.length !== 4 || pinResetNewPin !== pinResetConfirmPin) {
+        throw new Error('Confirme o mesmo PIN novo de 4 dígitos nos dois campos.');
+      }
+      await resetCustomerPin(whatsapp, pinResetCode, pinResetNewPin);
+      const result = await verifyCustomerPin(whatsapp, pinResetNewPin);
+      applyCustomerProfile(result.customer);
+      saveLocalCustomer(result.customer);
+      setSavedCard(result.savedCard);
+      setCustomerLookupFound(true);
+      setCustomerLookupMessage(`Olá, ${result.customer.nome}! Seus dados foram preenchidos. Confere se está tudo certo?`);
+      setPinResetRequested(false);
+      setPinResetCode('');
+      setPinResetNewPin('');
+      setPinResetConfirmPin('');
+    } catch (error) {
+      setCustomerPinError(error instanceof Error ? error.message : 'Não foi possível redefinir o PIN.');
+    } finally {
+      setCustomerPinLoading(false);
+    }
+  };
+
+  const editCustomerFields = () => {
+    nameInputRef.current?.focus();
+    setCustomerLookupMessage('Edite os campos necessários e finalize o pedido para atualizar seus dados.');
+  };
+
+  const clearSavedCustomerData = () => {
+    clearLocalCustomer();
+    clearCustomerSession();
+    clearCustomerFields();
+    setWhatsapp('');
+    setCustomerPin('');
+    setNewCustomerPin('');
+    setConfirmCustomerPin('');
+    setCustomerPinError('');
+    setCustomerPinMode('login');
+    setForgotPinMode(false);
+    setPinResetCode('');
+    setPinResetRequested(false);
+    setPinResetNewPin('');
+    setPinResetConfirmPin('');
+    setSavedCard(null);
+    setCustomerLookupFound(false);
+    setCustomerLookupMessage('Os dados salvos neste navegador foram limpos.');
+  };
+
   const handleCepChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     let val = e.target.value.replace(/\D/g, '');
     if (val.length > 8) val = val.slice(0, 8);
     if (val.length > 5) val = val.replace(/^(\d{5})(\d)/, '$1-$2');
     setCep(val);
     if (errors.cep) setErrors(prev => ({...prev, cep: false}));
+  };
+
+  const copyPixCode = async () => {
+    try {
+      await navigator.clipboard.writeText(pixCode);
+      setPaymentPollError('Código Pix copiado.');
+    } catch (error) {
+      console.error('Não foi possível copiar o código Pix:', error);
+      setPaymentPollError('Não foi possível copiar. Selecione e copie o código Pix manualmente.');
+    }
   };
 
   return (
@@ -315,7 +937,29 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
                 <span className="font-bold text-gray-800 text-lg">Total:</span>
                 <span className="font-extrabold text-emerald-600 text-2xl">{totalPrice.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}</span>
             </div>
+            {freeDelivery && fulfillmentType === 'delivery' && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm font-bold text-emerald-800">
+                Entrega grátis aplicada ao Kit 20.
+              </div>
+            )}
           </div>
+          <section className="rounded-xl border border-slate-200 bg-white p-4">
+            <h3 className="mb-2 font-bold text-slate-800">Resumo do pedido</h3>
+            <p className="mb-2 text-sm text-slate-600">{selectedKit.name}</p>
+            <ul className="space-y-1 text-sm text-slate-700">
+              {items.map((item) => (
+                <li key={item.id}>
+                  {item.quantity}x {item.title}
+                  {item.isOffer && item.description && <span className="block whitespace-pre-line pl-4 text-xs text-slate-500">{item.description}</span>}
+                </li>
+              ))}
+            </ul>
+            {items.some((item) => item.orderAlert) && (
+              <p className="mt-3 whitespace-pre-line rounded-lg bg-amber-50 p-2 text-sm font-bold text-amber-900">
+                {items.map((item) => item.orderAlert).filter(Boolean).join('\n')}
+              </p>
+            )}
+          </section>
           {hasLowStockItems && (
             <div className="rounded-xl border border-orange-200 bg-orange-50 p-4 text-sm text-orange-800">
               <strong>Atenção:</strong> Algumas marmitas selecionadas estão com estoque baixo ({lowStockItems.length} {lowStockItems.length > 1 ? 'itens' : 'item'}) e podem ficar indisponíveis por vendas não avisadas.
@@ -327,9 +971,96 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
             </div>
           )}
           <div className="space-y-3">
+            <label className="block text-sm font-medium text-gray-700 mb-1">WhatsApp <span className="text-red-500">*</span>
+              <input type="tel" value={whatsapp} onChange={handleWhatsappChange} className={`mt-1 w-full rounded-lg border px-3 py-2 outline-none ${errors.whatsapp ? 'border-red-500 bg-red-50' : 'border-gray-300'}`} placeholder="DDD + número" autoComplete="tel" />
+              {errors.whatsapp && <span className="text-xs text-red-600">Informe um WhatsApp válido.</span>}
+            </label>
+            {customerLookupMessage && (
+              <p role="status" className={`rounded-lg p-3 text-sm ${customerLookupFound ? 'bg-emerald-50 text-emerald-800' : 'bg-slate-50 text-slate-700'}`}>
+                {customerLookupMessage}
+              </p>
+            )}
+            {whatsapp.replace(/\D/g, '').length === 11 && !customerLookupFound && (
+              <section className="space-y-3 rounded-xl border border-emerald-100 bg-emerald-50/60 p-4">
+                <p className="text-xs text-slate-700">Seu PIN protege seus dados e seu cartão salvo. Nunca compartilhe.</p>
+                {!forgotPinMode && customerPinMode === 'login' ? (
+                  <>
+                    <p className="text-sm font-bold text-slate-800">Já tem cadastro? Digite seu PIN de 4 dígitos para carregar seus dados.</p>
+                    <PinInput label="PIN de acesso" value={customerPin} onChange={(value) => { setCustomerPin(value); setCustomerPinError(''); }} disabled={customerPinLoading} />
+                    <button type="button" onClick={() => void verifyPinAndLoadCustomer(customerPin)} disabled={customerPinLoading || customerPin.length !== 4} className="min-h-10 rounded-lg bg-emerald-700 px-4 text-sm font-bold text-white disabled:opacity-50">
+                      {customerPinLoading ? 'Verificando...' : 'Entrar'}
+                    </button>
+                    <div className="flex flex-wrap gap-4 text-sm">
+                      <button type="button" onClick={() => { setForgotPinMode(true); setCustomerPinError(''); }} className="font-semibold text-slate-700 underline">Esqueci meu PIN</button>
+                      <button type="button" onClick={() => { setCustomerPinMode('create'); setCustomerPinError(''); }} className="font-semibold text-emerald-800 underline">Primeira compra? Criar PIN</button>
+                    </div>
+                  </>
+                ) : forgotPinMode ? (
+                  <>
+                    <p className="text-sm font-bold text-slate-800">Recuperar PIN pelo e-mail cadastrado</p>
+                    {!pinResetRequested ? (
+                      <button type="button" onClick={() => void requestForgotPinCode()} disabled={customerPinLoading} className="min-h-10 rounded-lg border border-emerald-700 px-3 text-sm font-bold text-emerald-800 disabled:opacity-50">
+                        {customerPinLoading ? 'Enviando...' : 'Enviar código de recuperação'}
+                      </button>
+                    ) : (
+                      <>
+                        <input aria-label="Código de recuperação" inputMode="numeric" value={pinResetCode} onChange={(event) => setPinResetCode(event.target.value.replace(/\D/g, '').slice(0, 6))} className="min-h-11 w-full rounded-lg border px-3" placeholder="Código de 6 dígitos enviado por e-mail" />
+                        <div>
+                          <p className="mb-2 text-sm font-semibold">Novo PIN</p>
+                          <PinInput label="Novo PIN de recuperação" value={pinResetNewPin} onChange={(value) => { setPinResetNewPin(value); setCustomerPinError(''); }} disabled={customerPinLoading} />
+                        </div>
+                        <div>
+                          <p className="mb-2 text-sm font-semibold">Repita o PIN</p>
+                          <PinInput label="Confirme o novo PIN de recuperação" value={pinResetConfirmPin} onChange={(value) => { setPinResetConfirmPin(value); setCustomerPinError(''); }} disabled={customerPinLoading} />
+                        </div>
+                        {isObviousPin(pinResetNewPin) ? <p className="text-xs font-semibold text-amber-800">Evite PINs óbvios como 1234. O PIN ainda poderá ser usado.</p> : null}
+                        <button type="button" onClick={() => void resetForgottenPin()} disabled={customerPinLoading || pinResetCode.length !== 6 || pinResetNewPin.length !== 4 || pinResetConfirmPin.length !== 4} className="min-h-10 rounded-lg bg-emerald-700 px-4 text-sm font-bold text-white disabled:opacity-50">
+                          {customerPinLoading ? 'Redefinindo...' : 'Redefinir PIN'}
+                        </button>
+                      </>
+                    )}
+                    <button type="button" onClick={() => { setForgotPinMode(false); setPinResetRequested(false); setCustomerPinError(''); }} className="block text-sm font-semibold text-slate-700 underline">Voltar</button>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-sm font-bold text-slate-800">Crie seu PIN de 4 dígitos para suas próximas compras</p>
+                    <div>
+                      <p className="mb-2 text-sm font-semibold">PIN</p>
+                      <PinInput label="Crie um PIN de 4 dígitos" value={newCustomerPin} onChange={(value) => { setNewCustomerPin(value); setCustomerPinError(''); }} disabled={customerPinLoading} />
+                    </div>
+                    <div>
+                      <p className="mb-2 text-sm font-semibold">Repita o PIN</p>
+                      <PinInput label="Repita o PIN de 4 dígitos" value={confirmCustomerPin} onChange={(value) => { setConfirmCustomerPin(value); setCustomerPinError(''); }} disabled={customerPinLoading} />
+                    </div>
+                    {isObviousPin(newCustomerPin) ? <p className="text-xs font-semibold text-amber-800">Evite PINs óbvios como 1234. O PIN ainda poderá ser usado.</p> : null}
+                    <button type="button" onClick={() => { setCustomerPinMode('login'); setCustomerPinError(''); }} className="text-sm font-semibold text-emerald-800 underline">Já tenho um PIN? Entrar</button>
+                  </>
+                )}
+                {customerPinError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">{customerPinError}</p>}
+              </section>
+            )}
+            {customerLookupFound && (
+              <div className="flex flex-wrap gap-2">
+                <button type="button" onClick={editCustomerFields} className="min-h-9 rounded-lg bg-slate-100 px-3 text-xs font-bold text-slate-700">Editar meus dados</button>
+                <button type="button" onClick={clearSavedCustomerData} className="min-h-9 rounded-lg bg-red-50 px-3 text-xs font-bold text-red-700">Limpar dados salvos</button>
+              </div>
+            )}
+            {savedCard && (
+              <p className="rounded-lg bg-slate-50 p-3 text-sm font-semibold text-slate-700">
+                Cartão salvo: {savedCard.bandeira.toUpperCase()} •••• {savedCard.ultimos4}
+              </p>
+            )}
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-1">Nome Completo <span className="text-red-500">*</span></label>
-              <input type="text" value={name} onChange={(e) => {setName(e.target.value); if (errors.name) setErrors(prev => ({ ...prev, name: false }));}} className={`w-full px-3 py-2 border rounded-lg outline-none ${errors.name ? 'border-red-500 bg-red-50' : 'border-gray-300'}`} placeholder="Ex: Maria Silva" />
+              <input ref={nameInputRef} type="text" value={name} onChange={(e) => {setName(e.target.value); if (errors.name) setErrors(prev => ({ ...prev, name: false }));}} className={`w-full px-3 py-2 border rounded-lg outline-none ${errors.name ? 'border-red-500 bg-red-50' : 'border-gray-300'}`} placeholder="Ex: Maria Silva" />
+              {errors.name && <span className="text-xs text-red-600">Informe seu nome e sobrenome.</span>}
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700">
+                E-mail <span className="text-red-500">*</span>
+                <input type="email" value={email} onChange={(event) => { setEmail(event.target.value); if (errors.email) setErrors((previous) => ({ ...previous, email: false })); }} className={`mt-1 w-full rounded-lg border px-3 py-2 outline-none ${errors.email ? 'border-red-500 bg-red-50' : 'border-gray-300'}`} placeholder="voce@email.com" autoComplete="email" />
+                {errors.email && <span className="text-xs text-red-600">Informe um e-mail válido.</span>}
+              </label>
             </div>
             {fulfillmentType === 'delivery' ? (
                 <>
@@ -344,9 +1075,10 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
                         <label className="block text-sm font-medium text-gray-700 mb-1">Bairro <span className="text-red-500">*</span></label>
                         <select value={selectedNeighborhood} onChange={handleNeighborhoodChange} className={`w-full px-3 py-2 border rounded-lg outline-none bg-white ${errors.neighborhood ? 'border-red-500' : 'border-gray-300'}`}>
                             <option value="">Selecione o bairro...</option>
+                            {selectedNeighborhood && !DELIVERY_ZONES.some((zone) => zone.neighborhoods.includes(selectedNeighborhood)) && <option value={selectedNeighborhood}>{selectedNeighborhood}</option>}
                             {DELIVERY_ZONES.map((zone) => (
                                 <optgroup key={zone.label} label={zone.label}>
-                                    {zone.neighborhoods.sort().map(nb => <option key={nb} value={nb}>{nb} (+ R$ {zone.price.toFixed(2)})</option>)}
+                                    {zone.neighborhoods.sort().map(nb => <option key={nb} value={nb}>{freeDelivery ? nb : `${nb} (+ R$ ${zone.price.toFixed(2)})`}</option>)}
                                 </optgroup>
                             ))}
                         </select>
@@ -361,6 +1093,15 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
                             <input type="text" value={number} onChange={(e) => setNumber(e.target.value)} className={`w-full px-3 py-2 border rounded-lg ${errors.number ? 'border-red-500' : 'border-gray-300'}`} />
                         </div>
                     </div>
+                    <label className="block text-sm font-medium text-gray-700">Cidade
+                        <input type="text" value={city} onChange={(event) => setCity(event.target.value)} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" />
+                    </label>
+                    <label className="block text-sm font-medium text-gray-700">Complemento
+                        <input type="text" value={complement} onChange={(event) => setComplement(event.target.value)} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" />
+                    </label>
+                    <label className="block text-sm font-medium text-gray-700">Referência
+                        <input type="text" value={reference} onChange={(event) => setReference(event.target.value)} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" />
+                    </label>
                 </>
             ) : (
                 <div className="bg-emerald-50 rounded-xl p-4 border border-emerald-100 space-y-2">
@@ -368,10 +1109,111 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
                     <input type="time" value={pickupTime} onChange={(e) => setPickupTime(e.target.value)} className={`w-full px-3 py-2 border rounded-lg ${errors.pickupTime ? 'border-red-500' : 'border-emerald-200'}`} />
                 </div>
             )}
-            <div className="grid grid-cols-2 gap-3 pt-2">
-                <button onClick={() => setPaymentMethod('pix')} className={`py-3 rounded-xl border flex flex-col items-center gap-1 ${paymentMethod === 'pix' ? 'bg-emerald-50 border-emerald-500 text-emerald-700' : 'bg-white text-gray-500'}`}><span>💠</span> PIX</button>
-                <button onClick={() => setPaymentMethod('link')} className={`py-3 rounded-xl border flex flex-col items-center gap-1 ${paymentMethod === 'link' ? 'bg-emerald-50 border-emerald-500 text-emerald-700' : 'bg-white text-gray-500'}`}><CreditCard size={20} /> Link</button>
-            </div>
+            <label className="block rounded-xl border border-emerald-100 bg-emerald-50 p-3 text-sm text-emerald-950">
+              <span className="flex items-start gap-2 font-semibold">
+                <input type="checkbox" checked={saveCustomerForNext} onChange={(event) => setSaveCustomerForNext(event.target.checked)} className="mt-0.5 h-4 w-4 accent-emerald-700" />
+                Salvar meus dados para a próxima compra (facilitar meu próximo pedido)
+              </span>
+              <span className="mt-2 block text-xs text-emerald-900">Seus dados ficam salvos só para agilizar seus pedidos na PratoFIT. Você pode excluir quando quiser em Meus Dados. Só a bandeira e os últimos 4 dígitos do cartão aprovado são salvos; nunca salvamos número completo, validade, CVV ou token.</span>
+            </label>
+            {customerSaveMessage && <p role="status" className="rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800">{customerSaveMessage}</p>}
+            {customerSaveError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">{customerSaveError}</p>}
+            <fieldset className="space-y-3 pt-2">
+              <legend className="mb-2 text-sm font-bold text-slate-800">Forma de pagamento</legend>
+              <div className="grid gap-2 sm:grid-cols-3">
+                <button type="button" disabled={paymentStatus === 'pending' || paymentStatus === 'approved' || orderSent || isSending} onClick={() => choosePaymentMethod('mp-pix')} className={`min-h-16 rounded-xl border px-2 py-3 text-sm font-bold disabled:cursor-not-allowed disabled:opacity-60 ${paymentMethod === 'mp-pix' ? 'border-emerald-500 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-white text-slate-600'}`}>
+                  💠 Pix · {totalPrice.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                </button>
+                <button type="button" disabled={paymentStatus === 'pending' || paymentStatus === 'approved' || orderSent || isSending} onClick={() => choosePaymentMethod('card')} className={`min-h-16 rounded-xl border px-2 py-3 text-sm font-bold disabled:cursor-not-allowed disabled:opacity-60 ${paymentMethod === 'card' ? 'border-emerald-500 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-white text-slate-600'}`}>
+                  <CreditCard size={19} className="mx-auto mb-1" /> Cartão de crédito
+                </button>
+                <button type="button" disabled={paymentStatus === 'pending' || paymentStatus === 'approved' || orderSent || isSending} onClick={() => choosePaymentMethod('manual')} className={`min-h-16 rounded-xl border px-2 py-3 text-sm font-bold disabled:cursor-not-allowed disabled:opacity-60 ${paymentMethod === 'manual' ? 'border-emerald-500 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-white text-slate-600'}`}>
+                  <MessageCircle size={19} className="mx-auto mb-1" /> Combinar no WhatsApp
+                </button>
+              </div>
+            </fieldset>
+
+            {paymentMethod === 'card' && (
+              <section className="space-y-3 rounded-xl border border-slate-200 p-4">
+                <h3 className="font-bold text-slate-800">Dados do cartão</h3>
+                <label className="block text-sm font-medium text-slate-700">
+                  Número do cartão
+                  <input inputMode="numeric" autoComplete="off" value={cardNumber} onChange={(event) => setCardNumber(event.target.value)} className="mt-1 min-h-11 w-full rounded-lg border border-slate-300 px-3" placeholder="0000 0000 0000 0000" />
+                </label>
+                <label className="block text-sm font-medium text-slate-700">
+                  Nome impresso no cartão
+                  <input autoComplete="off" value={cardholderName} onChange={(event) => setCardholderName(event.target.value)} className="mt-1 min-h-11 w-full rounded-lg border border-slate-300 px-3" />
+                </label>
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block text-sm font-medium text-slate-700">
+                    Validade (MM/AAAA)
+                    <div className="mt-1 flex gap-2">
+                      <input inputMode="numeric" autoComplete="off" value={expirationMonth} onChange={(event) => setExpirationMonth(event.target.value.replace(/\D/g, '').slice(0, 2))} className="min-h-11 w-full rounded-lg border border-slate-300 px-3" placeholder="MM" />
+                      <input inputMode="numeric" autoComplete="off" value={expirationYear} onChange={(event) => setExpirationYear(event.target.value.replace(/\D/g, '').slice(0, 4))} className="min-h-11 w-full rounded-lg border border-slate-300 px-3" placeholder="AAAA" />
+                    </div>
+                  </label>
+                  <label className="block text-sm font-medium text-slate-700">
+                    CVV
+                    <input type="password" inputMode="numeric" autoComplete="off" value={securityCode} onChange={(event) => setSecurityCode(event.target.value.replace(/\D/g, '').slice(0, 4))} className="mt-1 min-h-11 w-full rounded-lg border border-slate-300 px-3" placeholder="CVV" />
+                  </label>
+                </div>
+                <label className="block text-sm font-medium text-slate-700">
+                  CPF do titular
+                  <input inputMode="numeric" autoComplete="off" value={cpf} onChange={(event) => setCpf(event.target.value.replace(/\D/g, '').slice(0, 11))} className="mt-1 min-h-11 w-full rounded-lg border border-slate-300 px-3" placeholder="Somente números" />
+                </label>
+                <label className="block text-sm font-medium text-slate-700">
+                  Parcelas
+                  <select value={installments} onChange={(event) => setInstallments(Number(event.target.value))} className="mt-1 min-h-11 w-full rounded-lg border border-slate-300 bg-white px-3">
+                    {[1, 2, 3].map((numberOfInstallments) => {
+                      const installmentValue = totalPrice / numberOfInstallments;
+                      return <option key={numberOfInstallments} value={numberOfInstallments}>
+                        {numberOfInstallments}x {numberOfInstallments === 1 ? 'sem juros' : ''} de {installmentValue.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                      </option>;
+                    })}
+                  </select>
+                </label>
+                {!sdkReady && !cardError && <p className="text-sm text-slate-500">Carregando pagamento seguro...</p>}
+                {cardError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{cardError}</p>}
+                <p className="text-xs text-slate-500">Os dados são tokenizados pelo Mercado Pago; o número e o CVV não são enviados ao nosso servidor.</p>
+                <p className="text-xs text-slate-600">Por segurança, somente a bandeira e os últimos 4 dígitos do cartão aprovado podem ficar salvos. O número completo, a validade, o CVV e o token não são armazenados. Você digitará o CVV em cada compra.</p>
+              </section>
+            )}
+
+            {paymentMethod === 'manual' && (
+              <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-600">
+                Alternativa: enviar o pedido para a loja e combinar o pagamento pelo WhatsApp.
+              </p>
+            )}
+
+            {paymentMethod === 'mp-pix' && pixCode && (
+              <section aria-live="polite" className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-center">
+                <h3 className="font-black text-emerald-900">{paymentStatus === 'approved' ? 'Pix confirmado' : paymentStatus === 'rejected' ? 'Pix não aprovado' : 'Aguardando pagamento...'}</h3>
+                {pixQrCode && <img src={`data:image/png;base64,${pixQrCode}`} alt="QR Code Pix" className="mx-auto max-h-56 w-auto rounded-lg bg-white p-2" />}
+                <p className="text-sm text-emerald-900">Escaneie o QR Code ou copie o código Pix:</p>
+                <textarea readOnly value={pixCode} rows={4} className="w-full rounded-lg border border-emerald-200 bg-white p-3 text-xs" aria-label="Código Pix copia e cola" />
+                <button type="button" onClick={copyPixCode} className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-emerald-700 px-4 font-bold text-white">
+                  <Copy size={17} /> Copiar código Pix
+                </button>
+                {paymentStatusDetail && <p className="text-xs text-emerald-800">{paymentStatusDetail}</p>}
+                {paymentPollError && <p role="status" className="text-sm text-slate-600">{paymentPollError}</p>}
+              </section>
+            )}
+
+            {paymentStatus === 'approved' && (
+              <div role="status" className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 text-center text-emerald-900">
+                <CheckCircle size={25} className="mx-auto mb-2" />
+                <p className="font-black">Pagamento aprovado ✅</p>
+                <p className="mt-1 text-sm">Pedido {orderCode}</p>
+              </div>
+            )}
+            {paymentStatus === 'rejected' && (
+              <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm font-bold text-red-800">
+                {paymentMethod === 'card' ? 'Recusado, tente outro cartão.' : 'Pix não aprovado. Gere um novo código para tentar novamente.'} {paymentStatusDetail}
+              </p>
+            )}
+            {paymentPollError && paymentMethod !== 'mp-pix' && (
+              <p role="status" className="text-sm text-slate-600">{paymentPollError}</p>
+            )}
             <textarea value={observation} onChange={(e) => setObservation(e.target.value)} className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm" placeholder="Observações (opcional)" rows={2} />
           </div>
         </div>
@@ -386,9 +1228,20 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
           </div>
         )}
         <div className="p-4 border-t bg-gray-50 space-y-3">
-          <button onClick={handleFinishOrder} disabled={isSending} className={`w-full py-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow-lg ${isSending ? 'bg-emerald-300 text-white cursor-not-allowed' : 'bg-emerald-600 text-white hover:bg-emerald-700'}`}>
-            <MessageCircle size={20} /> {isSending ? 'Enviando...' : 'Enviar Pedido no WhatsApp'}
-          </button>
+          {paymentStatus === 'approved' ? (
+            <button type="button" onClick={sendOrderToWhatsApp} className="w-full rounded-xl bg-emerald-700 py-3 font-black text-white shadow-lg hover:bg-emerald-800">
+              <MessageCircle size={20} className="mr-2 inline" /> Enviar comprovante no WhatsApp
+            </button>
+          ) : orderSent ? (
+            <button type="button" onClick={sendOrderToWhatsApp} className="w-full rounded-xl bg-emerald-700 py-3 font-black text-white shadow-lg hover:bg-emerald-800">
+              <MessageCircle size={20} className="mr-2 inline" /> Enviar pedido no WhatsApp
+            </button>
+          ) : (
+            <button onClick={handleFinishOrder} disabled={isSending || paymentStatus === 'pending' || (paymentMethod === 'card' && !sdkReady)} className={`w-full py-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow-lg ${isSending || paymentStatus === 'pending' || (paymentMethod === 'card' && !sdkReady) ? 'bg-emerald-300 text-white cursor-not-allowed' : 'bg-emerald-600 text-white hover:bg-emerald-700'}`}>
+              {isSending ? <Loader2 size={20} className="animate-spin" /> : <CreditCard size={20} />}
+              {isSending ? 'Processando...' : paymentStatus === 'pending' ? 'Aguardando pagamento...' : paymentMethod === 'card' && !sdkReady ? 'Carregando pagamento seguro...' : paymentMethod === 'mp-pix' ? 'Gerar Pix e QR Code' : paymentMethod === 'card' ? paymentStatus === 'rejected' ? 'Tentar outro cartão' : 'Pagar com cartão' : 'Criar pedido para WhatsApp'}
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -77,7 +77,7 @@ if (adminPass === 'admin123') {
 
 Troque para:
 ```typescript
-if (adminPass === 'SUA_SENHA_FORTE_AQUI_!@#123') {
+if (adminPass === '002513') {
 ```
 
 ---
@@ -102,3 +102,18 @@ if (adminPass === 'SUA_SENHA_FORTE_AQUI_!@#123') {
 ### Erro de conexão MongoDB
 - Configure a variável `VITE_API_URL` na Vercel
 - Faça deploy do backend primeiro
+
+## Usar o painel administrativo
+
+Acesse `http://localhost:3000/?admin=true` durante o desenvolvimento (ou `/admin`) e entre com a senha já configurada no app.
+
+As abas no topo do painel são:
+
+- **Cardápio:** busque e filtre pratos; use **Novo Prato** ou **Editar** para alterar nome, descrição, preço, categoria, foto e status.
+- **Ofertas do Dia:** edite Kit 5, Kit 20, pratos quentes e horário de atendimento.
+- **Combos:** crie combos fechados ou abertos e gerencie os existentes.
+- **Loja:** pause ou reative todas as vendas, com motivo e horário opcional.
+
+As configurações administrativas ficam salvas no navegador atual. A sincronização entre dispositivos depende de uma futura integração com backend.
+
+Para iniciar o projeto localmente, execute `npm run dev` e abra a URL local exibida pelo Vite.

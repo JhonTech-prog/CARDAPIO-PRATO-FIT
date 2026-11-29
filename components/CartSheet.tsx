@@ -12,14 +12,15 @@ interface CartSheetProps {
   onChangeKit: () => void;
   onCheckout: () => void;
   onClearCart: () => void;
+  cartMode?: 'kit' | 'offers';
 }
 
-const CartSheet: React.FC<CartSheetProps> = ({ isOpen, onClose, items, onUpdateQuantity, selectedKit, onChangeKit, onCheckout, onClearCart }) => {
+const CartSheet: React.FC<CartSheetProps> = ({ isOpen, onClose, items, onUpdateQuantity, selectedKit, onChangeKit, onCheckout, onClearCart, cartMode = 'kit' }) => {
   if (!isOpen || !selectedKit) return null;
 
   const totalSelected = items.reduce((acc, item) => acc + item.quantity, 0);
-  const isComplete = totalSelected === selectedKit.totalMeals;
-  const remaining = selectedKit.totalMeals - totalSelected;
+  const isComplete = cartMode === 'offers' ? items.length > 0 : totalSelected === selectedKit.totalMeals;
+  const remaining = cartMode === 'offers' ? 0 : selectedKit.totalMeals - totalSelected;
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end">
@@ -35,7 +36,7 @@ const CartSheet: React.FC<CartSheetProps> = ({ isOpen, onClose, items, onUpdateQ
           <div className="flex justify-between items-center mb-4">
             <div className="flex items-center gap-2 text-gray-800 font-bold">
               <ShoppingBag size={20} className="text-emerald-600"/>
-              <h2>Meu Kit</h2>
+              <h2>{cartMode === 'offers' ? 'Meu pedido' : 'Meu Kit'}</h2>
             </div>
             <div className="flex items-center gap-1">
                 {items.length > 0 && (
@@ -58,8 +59,8 @@ const CartSheet: React.FC<CartSheetProps> = ({ isOpen, onClose, items, onUpdateQ
                 <span className="font-black text-xl text-emerald-600">{selectedKit.price.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}</span>
             </div>
             <div className="flex justify-between items-center text-[10px] text-gray-400 uppercase font-bold tracking-widest mt-2">
-                <span>{selectedKit.totalMeals} refeições</span>
-                <button onClick={onChangeKit} className="text-orange-500 hover:underline">Trocar plano</button>
+                <span>{cartMode === 'offers' ? `${totalSelected} itens` : `${selectedKit.totalMeals} refeições`}</span>
+                {cartMode === 'kit' && <button onClick={onChangeKit} className="text-orange-500 hover:underline">Trocar plano</button>}
             </div>
           </div>
         </div>
@@ -69,7 +70,7 @@ const CartSheet: React.FC<CartSheetProps> = ({ isOpen, onClose, items, onUpdateQ
             {isComplete ? (
                 <>
                     <CheckCircle size={14} />
-                    <span>Seu kit está prontinho!</span>
+                    <span>{cartMode === 'offers' ? 'Seu pedido está prontinho!' : 'Seu kit está prontinho!'}</span>
                 </>
             ) : (
                 <>
@@ -93,11 +94,18 @@ const CartSheet: React.FC<CartSheetProps> = ({ isOpen, onClose, items, onUpdateQ
               const hasReachedStock = !item.available || item.quantity >= item.stock;
               return (
                 <div key={item.id} className="flex gap-4 p-3 bg-white border border-gray-100 rounded-xl shadow-sm">
-                  <img src={item.imageUrl} alt={item.title} className="w-16 h-16 rounded-lg object-cover border border-gray-50" />
+                  {item.imageUrl ? (
+                    <img src={item.imageUrl} alt={item.title} className="w-16 h-16 rounded-lg object-cover border border-gray-50" />
+                  ) : (
+                    <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-lg border border-emerald-100 bg-emerald-50 text-emerald-600">
+                      <ShoppingBag size={22} />
+                    </div>
+                  )}
                   <div className="flex-1 flex flex-col justify-between">
                     <div>
                         <h4 className="text-sm font-bold text-gray-800 line-clamp-1">{item.title}</h4>
                         <p className="text-[10px] text-gray-400 uppercase font-bold">{item.category}</p>
+                        {item.isOffer && item.description && <p className="mt-1 whitespace-pre-line text-xs text-slate-600">{item.description}</p>}
                     </div>
                     
                     <div className="flex justify-between items-center mt-2">
@@ -117,8 +125,8 @@ const CartSheet: React.FC<CartSheetProps> = ({ isOpen, onClose, items, onUpdateQ
                         <span className="text-xs w-4 text-center font-black">{item.quantity}</span>
                         <button 
                           onClick={() => onUpdateQuantity(item.id, 1)}
-                          disabled={isComplete || hasReachedStock}
-                          className={`transition-colors ${isComplete || hasReachedStock ? 'text-gray-200 cursor-not-allowed' : 'text-emerald-600 hover:text-emerald-700'}`}
+                          disabled={(cartMode === 'kit' && isComplete) || hasReachedStock}
+                          className={`transition-colors ${(cartMode === 'kit' && isComplete) || hasReachedStock ? 'text-gray-200 cursor-not-allowed' : 'text-emerald-600 hover:text-emerald-700'}`}
                         >
                           <Plus size={14} />
                         </button>

@@ -16,6 +16,8 @@ export interface MenuItem {
 
 export interface CartItem extends MenuItem {
   quantity: number;
+  isOffer?: boolean;
+  orderAlert?: string;
 }
 
 // Added KitDefinition here as it is being imported from this file by components

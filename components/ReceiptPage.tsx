@@ -2,11 +2,12 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Printer } from 'lucide-react';
 import { PICKUP_INFO } from '../constants';
 
-const API_URL = import.meta.env.VITE_API_URL || window.location.origin;
+const API_URL = import.meta.env.DEV ? window.location.origin : import.meta.env.VITE_API_URL || window.location.origin;
 
 interface ReceiptItem {
   title: string;
   quantity: number;
+  details?: string;
 }
 
 interface ReceiptOrder {
@@ -24,9 +25,10 @@ interface ReceiptOrder {
   selectedKitPrice: number;
   deliveryFee: number;
   totalPrice: number;
-  paymentMethod: 'link' | 'pix';
+  paymentMethod: 'link' | 'pix' | 'mercado_pago_credito';
   observation: string;
   lowStockWarning: boolean;
+  orderAlert?: string;
   reservationId?: string;
   reservationExpiresAt?: string;
 }
@@ -99,7 +101,7 @@ const ReceiptPage: React.FC = () => {
                 <div className="text-lg font-bold text-slate-900">{order.customerName}</div>
                 <div className="mt-3 text-sm text-slate-600 space-y-1">
                   <div>Plano: {order.selectedKitName}</div>
-                  <div>Pagamento: {order.paymentMethod === 'pix' ? 'PIX' : 'Link de pagamento'}</div>
+                  <div>Pagamento: {order.paymentMethod === 'pix' ? 'PIX' : order.paymentMethod === 'mercado_pago_credito' ? 'Cartão de crédito (Mercado Pago)' : 'Pagamento manual pelo WhatsApp'}</div>
                   {order.reservationId && <div>Reserva ERP: {order.reservationId}</div>}
                   {order.reservationExpiresAt && <div>Reserva válida até: {new Date(order.reservationExpiresAt).toLocaleString('pt-BR')}</div>}
                   {order.observation && <div>Obs: {order.observation}</div>}
@@ -111,12 +113,17 @@ const ReceiptPage: React.FC = () => {
                 <div className="space-y-2">
                   {order.items.map((item, index) => (
                     <div key={`${item.title}-${index}`} className="flex justify-between text-sm text-slate-800">
-                      <span className="font-medium">{item.title}</span>
+                      <span className="font-medium">{item.title}{item.details && <span className="mt-1 block whitespace-pre-line text-xs font-normal text-slate-500">{item.details}</span>}</span>
                       <span>{item.quantity}x</span>
                     </div>
                   ))}
                 </div>
               </div>
+              {order.orderAlert && (
+                <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-sm font-bold text-amber-900">
+                  {order.orderAlert}
+                </div>
+              )}
 
               <div className="rounded-3xl border border-slate-200 bg-slate-50 p-4 space-y-3 text-sm text-slate-700">
                 <div className="font-semibold text-slate-800">Informações de entrega</div>
