@@ -12,18 +12,20 @@ import { Ingredient, Recipe, StockMovement } from './ingredientModels.js';
 import { ingredientService } from './ingredientService.js';
 
 const SERVER_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
-const SERVER_ENV_PATH = path.resolve(SERVER_DIRECTORY, '.env');
-const ROOT_ENV_PATH = path.resolve(SERVER_DIRECTORY, '../.env');
-const serverEnvResult = dotenv.config({ path: SERVER_ENV_PATH });
+const SERVER_ENV_PATH = path.join(SERVER_DIRECTORY, '.env');
+const ROOT_ENV_PATH = path.join(SERVER_DIRECTORY, '..', '.env');
 const hasMercadoPagoAccessToken = () => {
   const token = process.env.MP_ACCESS_TOKEN?.trim();
   return Boolean(token && !token.startsWith('[COLOQUE_'));
 };
 
-if (serverEnvResult.error || !hasMercadoPagoAccessToken()) {
-  if (!hasMercadoPagoAccessToken()) delete process.env.MP_ACCESS_TOKEN;
-  dotenv.config({ path: ROOT_ENV_PATH });
+dotenv.config({ path: SERVER_ENV_PATH });
+for (const name of ['MONGO_URI', 'ADMIN_PASSWORD']) {
+  const value = process.env[name]?.trim();
+  if (!value || value.startsWith('[')) delete process.env[name];
 }
+if (!hasMercadoPagoAccessToken()) delete process.env.MP_ACCESS_TOKEN;
+dotenv.config({ path: ROOT_ENV_PATH });
 
 const adminPassword = process.env.ADMIN_PASSWORD?.trim();
 if (!adminPassword || adminPassword.startsWith('[') || adminPassword.length < 6) {
@@ -48,11 +50,14 @@ app.use(cors());
 app.use(express.json());
 
 // Conexão MongoDB
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/pratofit';
-
-mongoose.connect(MONGODB_URI)
-  .then(() => console.log('✅ Conectado ao MongoDB'))
-  .catch(err => console.error('❌ Erro ao conectar ao MongoDB:', err));
+const MONGO_URI = process.env.MONGO_URI?.trim();
+if (!MONGO_URI) {
+  console.error('MONGO_URI não configurado em server/.env nem em .env');
+} else {
+  mongoose.connect(MONGO_URI, { dbName: 'pratofit' })
+    .then(() => console.log('✅ Conectado ao MongoDB'))
+    .catch(err => console.error('❌ Erro ao conectar ao MongoDB:', err));
+}
 
 // Schema do Produto
 const productSchema = new mongoose.Schema({

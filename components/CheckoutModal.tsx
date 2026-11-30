@@ -466,7 +466,12 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
     ? `${address}${number ? ', Nº ' + number : ''}${selectedNeighborhood ? ' - ' + selectedNeighborhood : ''}`
     : PICKUP_INFO.address;
 
-  const totalPrice = selectedKit.price + deliveryFee;
+  const totalComplementPrice = items.reduce((total, item) => {
+    const complementUnitPrice = (item.selectedComplements ?? [])
+      .reduce((complementTotal, complement) => complementTotal + complement.preco, 0);
+    return total + complementUnitPrice * item.quantity;
+  }, 0);
+  const totalPrice = selectedKit.price + totalComplementPrice + deliveryFee;
   const lowStockItems = isOfferCheckout ? [] : items.filter(item => item.stock < 5);
   const hasLowStockItems = lowStockItems.length > 0;
 
@@ -485,7 +490,20 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
     complement,
     reference,
     pickupTime,
-    items: items.map(item => ({ title: item.title, quantity: item.quantity, details: item.isOffer ? item.description : undefined })),
+    items: items.map((item) => {
+      const selectedNames = (item.selectedComplements ?? [])
+        .map((complement) => `${complement.nome}${complement.preco > 0 ? ` (+${complement.preco.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })})` : ''}`)
+        .join(' + ');
+      const details = [
+        item.isOffer ? item.description : '',
+        selectedNames ? `Complementos: ${selectedNames}` : '',
+        item.itemObservation ? `Observação: ${item.itemObservation}` : '',
+        item.selectedComplements?.length
+          ? `Subtotal do prato: ${(item.price * item.quantity).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}`
+          : '',
+      ].filter(Boolean).join('\n');
+      return { title: item.title, quantity: item.quantity, details: details || undefined };
+    }),
     selectedKitName: selectedKit.name,
     selectedKitPrice: selectedKit.price,
     deliveryFee,
@@ -528,7 +546,10 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
     });
     message += `--------------------------------\n`;
     message += `*Plano:* ${selectedKit?.name}\n`;
-    message += `*Itens:* ${selectedKit?.price.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}\n`;
+    message += `*Itens:* ${((selectedKit?.price ?? 0) + totalComplementPrice).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}\n`;
+    if (totalComplementPrice > 0) {
+      message += `*Adicionais:* ${totalComplementPrice.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}\n`;
+    }
     if (fulfillmentType === 'delivery') {
       message += `*Taxa:* ${deliveryFee.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}\n`;
     }
@@ -538,7 +559,12 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
     }
     message += `--------------------------------\n`;
     items.forEach((item) => {
-      message += `• ${item.quantity}x ${item.title}\n`;
+      const selectedNames = item.selectedComplements?.map((complement) => complement.nome).join(' + ');
+      const lineTotal = item.price > 0
+        ? (item.price * item.quantity).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })
+        : 'Incluído no plano';
+      message += `• ${item.quantity}x ${item.title}${selectedNames ? ` + ${selectedNames}` : ''} - ${lineTotal}\n`;
+      if (item.itemObservation) message += `   Obs.: ${item.itemObservation}\n`;
       if (item.isOffer && item.description) {
         item.description.split('\n').forEach((detail) => { message += `   - ${detail}\n`; });
       }
@@ -674,22 +700,26 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
       }
 
       if (!isOfferCheckout && isErpConfigured) {
-        try {
-          reservation = await erpService.createReservation(
-            items.map(item => ({
-              externalProductId: item.externalProductId,
-              quantity: item.quantity
-            })),
-            name.trim(),
-            crypto.randomUUID()
-          );
-          setStockReservation(reservation);
-        } catch (error) {
-          if (!(error instanceof ErpApiError)
-            || (error.status !== undefined && error.status < 500)) {
-            throw error;
+        const reservationItems = [...items.reduce((byProduct, item) => {
+          if (!item.externalProductId) return byProduct;
+          byProduct.set(item.externalProductId, (byProduct.get(item.externalProductId) ?? 0) + item.quantity);
+          return byProduct;
+        }, new Map<string, number>())].map(([externalProductId, quantity]) => ({ externalProductId, quantity }));
+        if (reservationItems.length > 0) {
+          try {
+            reservation = await erpService.createReservation(
+              reservationItems,
+              name.trim(),
+              crypto.randomUUID()
+            );
+            setStockReservation(reservation);
+          } catch (error) {
+            if (!(error instanceof ErpApiError)
+              || (error.status !== undefined && error.status < 500)) {
+              throw error;
+            }
+            console.warn('ERP indisponível, usando cardápio local');
           }
-          console.warn('ERP indisponível, usando cardápio local');
         }
       }
 
@@ -957,11 +987,18 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
             <ul className="space-y-1 text-sm text-slate-700">
               {items.map((item) => (
                 <li key={item.id}>
-                  {item.quantity}x {item.title}
+                  {item.quantity}x {item.title} — {item.price > 0
+                    ? (item.price * item.quantity).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })
+                    : 'Incluído no plano'}
+                  {item.selectedComplements && item.selectedComplements.length > 0 && (
+                    <span className="block pl-4 text-xs text-slate-500">+ {item.selectedComplements.map((complement) => complement.nome).join(' + ')}</span>
+                  )}
+                  {item.itemObservation && <span className="block pl-4 text-xs text-slate-500">Obs.: {item.itemObservation}</span>}
                   {item.isOffer && item.description && <span className="block whitespace-pre-line pl-4 text-xs text-slate-500">{item.description}</span>}
                 </li>
               ))}
             </ul>
+            {totalComplementPrice > 0 && <p className="mt-2 text-xs font-semibold text-slate-600">Adicionais: {totalComplementPrice.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}</p>}
             {items.some((item) => item.orderAlert) && (
               <p className="mt-3 whitespace-pre-line rounded-lg bg-amber-50 p-2 text-sm font-bold text-amber-900">
                 {items.map((item) => item.orderAlert).filter(Boolean).join('\n')}

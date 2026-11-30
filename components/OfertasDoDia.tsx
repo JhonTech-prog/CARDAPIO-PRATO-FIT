@@ -17,6 +17,7 @@ interface OfertasDoDiaProps {
   onOpenCart: () => void;
   onVerCardapio: () => void;
   quantidadeCarrinho: number;
+  displayMode?: 'pagina' | 'kits';
 }
 
 const moeda = (valor: number) =>
@@ -71,7 +72,10 @@ const OfertasDoDia: React.FC<OfertasDoDiaProps> = ({
   onOpenCart,
   onVerCardapio,
   quantidadeCarrinho,
+  displayMode = 'pagina',
 }) => {
+  const embeddedKits = displayMode === 'kits';
+  const ContentContainer = embeddedKits ? 'div' : 'main';
   const [montandoKit20, setMontandoKit20] = useState(false);
   const [quantidades, setQuantidades] = useState<Record<string, number>>({});
   const [adminSettings] = useState(loadAdminSettings);
@@ -128,8 +132,8 @@ const OfertasDoDia: React.FC<OfertasDoDiaProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-[#f7f8f6] text-slate-900">
-      <header className="sticky top-0 z-20 border-b border-emerald-100 bg-white">
+    <div className={embeddedKits ? 'text-slate-900' : 'min-h-screen bg-[#f7f8f6] text-slate-900'}>
+      {!embeddedKits && <header className="sticky top-0 z-20 border-b border-emerald-100 bg-white">
         <div className="mx-auto flex max-w-[480px] items-center justify-between px-4 py-3">
           <div className="flex items-center gap-3">
             <img src="https://i.postimg.cc/C1mfH4ML/LOGO-2.png" alt="PratoFit" className="h-10 w-auto" />
@@ -145,9 +149,9 @@ const OfertasDoDia: React.FC<OfertasDoDiaProps> = ({
             </button>
           </div>
         </div>
-      </header>
+      </header>}
 
-      <main className="mx-auto max-w-[480px] space-y-5 px-4 py-5">
+      <ContentContainer className={embeddedKits ? 'space-y-4' : 'mx-auto max-w-[480px] space-y-5 px-4 py-5'}>
         {montandoKit20 ? (
           <section>
             <button onClick={() => setMontandoKit20(false)} className="mb-4 flex min-h-11 items-center gap-2 font-bold text-emerald-700">
@@ -179,11 +183,11 @@ const OfertasDoDia: React.FC<OfertasDoDiaProps> = ({
           </section>
         ) : (
           <>
-            <section className="rounded-3xl bg-emerald-700 p-5 text-white shadow-lg">
+            {!embeddedKits && <section className="rounded-3xl bg-emerald-700 p-5 text-white shadow-lg">
               <p className="text-xs font-black uppercase tracking-[0.2em] text-emerald-100">Comida de verdade, sem complicação</p>
               <h1 className="mt-2 text-3xl font-black">Ofertas do Dia</h1>
               <p className="mt-2 text-sm text-emerald-50">Escolha sua oferta e peça direto pelo WhatsApp.</p>
-            </section>
+            </section>}
 
             {!adminSettings.deletedComboIds.includes(kit5.id) && (statusOfertas[kit5.id] ?? kit5.ativo) && (
               <section className="rounded-3xl bg-white p-5 shadow-sm">
@@ -214,7 +218,7 @@ const OfertasDoDia: React.FC<OfertasDoDiaProps> = ({
               </section>
             )}
 
-            {pratosQuentesAtivos.length > 0 && (
+            {!embeddedKits && pratosQuentesAtivos.length > 0 && (
               <section className="rounded-3xl bg-white p-5 shadow-sm">
                 <div className="flex items-center gap-2">
                   <Utensils className="text-emerald-700" size={21} />
@@ -243,12 +247,12 @@ const OfertasDoDia: React.FC<OfertasDoDiaProps> = ({
               </section>
             )}
 
-            <button onClick={onVerCardapio} className="min-h-14 w-full rounded-2xl border-2 border-emerald-700 bg-white px-4 font-black text-emerald-800">
+            {!embeddedKits && <button onClick={onVerCardapio} className="min-h-14 w-full rounded-2xl border-2 border-emerald-700 bg-white px-4 font-black text-emerald-800">
               VER CARDÁPIO COMPLETO
-            </button>
+            </button>}
           </>
         )}
-      </main>
+      </ContentContainer>
     </div>
   );
 };

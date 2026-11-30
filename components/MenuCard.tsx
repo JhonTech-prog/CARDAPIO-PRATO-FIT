@@ -1,118 +1,90 @@
 
 import React, { useState } from 'react';
 import { MenuItem } from '../types';
-import { Plus, Minus, ImageOff, Lock, ShoppingCart, AlertTriangle } from 'lucide-react';
+import { Plus, Minus, ImageOff, Lock, AlertTriangle } from 'lucide-react';
+
+const moeda = (valor: number) =>
+  valor.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 
 interface MenuCardProps {
   item: MenuItem;
-  onAdd: (item: MenuItem) => void;
+  onSelect: (item: MenuItem) => void;
   onRemove: (item: MenuItem) => void;
   isLimitReached: boolean;
   quantity: number;
+  displayContext?: 'kit' | 'catalog';
 }
 
-const MenuCard: React.FC<MenuCardProps> = ({ item, onAdd, onRemove, isLimitReached, quantity }) => {
+const MenuCard: React.FC<MenuCardProps> = ({ item, onSelect, onRemove, isLimitReached, quantity, displayContext = 'kit' }) => {
   const [imgError, setImgError] = useState(false);
   const isOutOfStock = !item.available || item.stock <= 0;
   const isLowStock = item.stock > 0 && item.stock <= 5;
   const hasReachedStockLimit = quantity >= item.stock;
 
   return (
-    <div className={`relative bg-white border rounded-2xl p-4 flex justify-between gap-4 transition-all duration-300 h-full shadow-sm hover:shadow-md group
+    <div className={`relative bg-white border rounded-2xl p-4 transition-all duration-300 h-full shadow-sm hover:shadow-md group
       ${quantity > 0 ? 'border-emerald-200 ring-1 ring-emerald-50 bg-emerald-50/10' : 'border-slate-100'} 
       ${isOutOfStock ? 'opacity-75' : ''}`}>
-      
-      <div className="flex flex-col justify-between flex-1">
-        <div>
-          <div className="flex items-start justify-between mb-1">
-            <h3 className={`font-black text-base leading-tight ${isOutOfStock ? 'text-slate-400 line-through' : 'text-slate-800'}`}>
+      <button
+        type="button"
+        onClick={() => onSelect(item)}
+        disabled={isOutOfStock}
+        className="flex w-full justify-between gap-4 text-left disabled:cursor-not-allowed"
+        aria-label={`Personalizar ${item.title}`}
+      >
+        <div className="flex flex-1 flex-col justify-between">
+          <div>
+            <h3 className={`mb-1 text-base font-black leading-tight ${isOutOfStock ? 'text-slate-400 line-through' : 'text-slate-800'}`}>
               {item.title}
             </h3>
-          </div>
-          
-          <p className="text-slate-500 text-xs sm:text-sm line-clamp-2 mb-3 font-medium opacity-80">
-            {item.description}
-          </p>
-
-          <div className="flex flex-wrap items-center gap-2 mb-2">
-            <span className="text-slate-400 text-[10px] uppercase font-black tracking-widest bg-slate-50 px-2 py-0.5 rounded">{item.serving}</span>
-            {isLowStock && !isOutOfStock && (
-              <span className="flex items-center gap-1 text-[10px] font-black text-orange-600 bg-orange-50 px-2 py-0.5 rounded border border-orange-100 animate-pulse">
-                <AlertTriangle size={10} /> SÓ RESTAM {item.stock}
-              </span>
-            )}
-          </div>
-        </div>
-        
-        <div className="flex flex-wrap items-center gap-2 mt-auto">
-            <div className="flex flex-wrap gap-1">
-                {item.tags?.map(tag => (
-                    <span key={tag} className="text-[9px] font-black uppercase bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-full border border-emerald-100">
-                        {tag}
-                    </span>
-                ))}
+            <p className="mb-3 line-clamp-2 text-xs font-medium text-slate-500 opacity-80 sm:text-sm">{item.description}</p>
+            <p className="mb-2 text-sm font-black text-emerald-700">{item.price > 0 ? moeda(item.price) : 'Incluído no kit'}</p>
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              <span className="rounded bg-slate-50 px-2 py-0.5 text-[10px] font-black uppercase tracking-widest text-slate-400">{item.serving}</span>
+              {isLowStock && !isOutOfStock && (
+                <span className="flex animate-pulse items-center gap-1 rounded border border-orange-100 bg-orange-50 px-2 py-0.5 text-[10px] font-black text-orange-600">
+                  <AlertTriangle size={10} /> SÓ RESTAM {item.stock}
+                </span>
+              )}
             </div>
+          </div>
+          <div className="mt-auto flex flex-wrap gap-1">
+            {item.tags?.map(tag => (
+              <span key={tag} className="rounded-full border border-emerald-100 bg-emerald-50 px-2 py-0.5 text-[9px] font-black uppercase text-emerald-700">{tag}</span>
+            ))}
+          </div>
         </div>
-      </div>
-
-      <div className="relative w-24 h-24 sm:w-32 sm:h-32 flex-shrink-0">
-        <div className={`w-full h-full relative overflow-hidden rounded-2xl border border-slate-50 shadow-inner ${isOutOfStock ? 'grayscale opacity-50' : ''}`}>
-            {!imgError ? (
-            <img 
-                src={item.imageUrl} 
-                alt={item.title} 
-                onError={() => setImgError(true)}
-                className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-110"
-            />
-            ) : (
-            <div className="w-full h-full bg-slate-50 flex flex-col items-center justify-center text-slate-300 p-2 text-center">
-                <ImageOff size={20} className="mb-1 opacity-50" />
-                <span className="text-[10px] font-black opacity-50 uppercase tracking-tighter">Sem Imagem</span>
+        <div className={`relative h-24 w-24 shrink-0 overflow-hidden rounded-2xl border border-slate-50 shadow-inner sm:h-32 sm:w-32 ${isOutOfStock ? 'grayscale opacity-50' : ''}`}>
+          {!imgError ? (
+            <img src={item.imageUrl} alt={item.title} onError={() => setImgError(true)} className="h-full w-full object-cover transition-transform duration-700 group-hover:scale-110" />
+          ) : (
+            <div className="flex h-full w-full flex-col items-center justify-center bg-slate-50 p-2 text-center text-slate-300">
+              <ImageOff size={20} className="mb-1 opacity-50" />
+              <span className="text-[10px] font-black uppercase tracking-tighter opacity-50">Sem Imagem</span>
             </div>
-            )}
-
-            {isOutOfStock && (
-                <div className="absolute inset-0 bg-slate-800/80 flex items-center justify-center text-white font-black text-[10px] rotate-[-12deg] shadow-lg tracking-widest uppercase">
-                    Esgotado
-                </div>
-            )}
+          )}
+          {isOutOfStock && <div className="absolute inset-0 flex rotate-[-12deg] items-center justify-center bg-slate-800/80 text-[10px] font-black uppercase tracking-widest text-white shadow-lg">Esgotado</div>}
         </div>
-        
-        {/* Quantity Badge */}
+      </button>
+
+      {quantity > 0 && <div className="absolute -left-2 -top-2 z-10 flex h-7 w-7 items-center justify-center rounded-full border-2 border-white bg-orange-500 text-xs font-black text-white shadow-lg">{quantity}</div>}
+      <div className="absolute -bottom-3 -right-2 z-10 flex gap-2">
         {quantity > 0 && (
-          <div className="absolute -top-2 -left-2 bg-orange-500 text-white w-7 h-7 rounded-full flex items-center justify-center text-xs font-black shadow-lg z-10 border-2 border-white animate-bounce">
-            {quantity}
-          </div>
+          <button type="button" onClick={() => onRemove(item)} aria-label={`Remover ${item.title} do ${displayContext === 'kit' ? 'kit' : 'carrinho'}`} className="flex items-center justify-center rounded-full border border-slate-200 bg-white p-2.5 text-slate-500 shadow-xl transition-all hover:bg-red-50 hover:text-red-500 active:scale-90">
+            <Minus size={18} />
+          </button>
         )}
-        
-        {/* Action Buttons */}
-        <div className="absolute -bottom-3 -right-2 flex gap-2 z-10">
-            {quantity > 0 && (
-                <button 
-                    onClick={() => onRemove(item)}
-                    className="p-2.5 rounded-full border transition-all shadow-xl flex items-center justify-center bg-white text-slate-500 border-slate-200 hover:bg-red-50 hover:text-red-500 active:scale-90"
-                >
-                    <Minus size={18} />
-                </button>
-            )}
-
-            <button 
-                onClick={() => !isOutOfStock && !hasReachedStockLimit && onAdd(item)}
-                disabled={isOutOfStock || hasReachedStockLimit}
-                className={`p-2.5 rounded-full border transition-all shadow-xl flex items-center justify-center
-                    ${isOutOfStock || hasReachedStockLimit
-                        ? 'bg-slate-200 text-slate-400 border-slate-300 cursor-not-allowed' 
-                        : isLimitReached
-                            ? 'bg-orange-100 text-orange-500 border-orange-200 hover:bg-orange-200 active:scale-90' 
-                            : 'bg-emerald-600 text-white border-emerald-700 hover:bg-emerald-700 hover:scale-105 active:scale-90'
-                    }`}
-            >
-                {isOutOfStock ? <Lock size={18} /> : 
-                 hasReachedStockLimit ? <Lock size={18} /> :
-                 isLimitReached ? <ShoppingCart size={18} /> : 
-                 <Plus size={18} />}
-            </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => onSelect(item)}
+          disabled={isOutOfStock || hasReachedStockLimit || isLimitReached}
+          aria-label={`Personalizar e adicionar ${item.title}`}
+          className={`flex items-center justify-center rounded-full border p-2.5 shadow-xl transition-all ${isOutOfStock || hasReachedStockLimit || isLimitReached
+            ? 'cursor-not-allowed border-slate-300 bg-slate-200 text-slate-400'
+            : 'border-emerald-700 bg-emerald-600 text-white hover:scale-105 hover:bg-emerald-700 active:scale-90'}`}
+        >
+          {isOutOfStock || hasReachedStockLimit ? <Lock size={18} /> : <Plus size={18} />}
+        </button>
       </div>
     </div>
   );

@@ -53,3 +53,9 @@ Customer PINs are four digits and are stored only as bcrypt hashes in MongoDB. A
 The browser never stores the PIN. A trusted device keeps the customer profile locally; a successful PIN login can also cache only the card brand and last four digits. MongoDB may store those same masked card details after an approved card payment. The full card number, expiry, CVV, CPF, and card token are never stored. The CVV remains mandatory on every purchase. When the backend or Resend is unavailable, the browser-local profile remains available, but PIN verification and recovery require the backend.
 
 Admin login and the customer list are validated by the backend. Set `ADMIN_PASSWORD` (at least 6 characters) in `server/.env`; do not put it in frontend environment variables. `ADMIN_SESSION_SECRET` is optional: if missing or shorter than 32 characters, the backend generates a random secret for that server session. This invalidates admin sessions when the backend restarts; set a random secret of at least 32 characters to keep sessions valid across restarts.
+
+## Menu categories and complements
+
+The Admin panel stores categories, dish assignments, and complements in browser `localStorage` through `data/adminSettings.ts`; synchronizing this catalog to MongoDB is still a TODO. Create categories in the **Categorias** tab, then edit a dish to add optional complements or required radio groups. The full menu displays active categories as filters and collects the selected complements in the cart, receipt, checkout summary, and WhatsApp order.
+
+The public home page uses active catalog categories for its product sections and horizontal shortcuts. In **Admin > Ofertas do Dia > Destaques da página inicial**, add up to three banner slides by choosing a dish, title, subtitle, and active state. Category links use `/categoria/<slug>` and can be shared directly; category settings and highlights remain local to the browser.
