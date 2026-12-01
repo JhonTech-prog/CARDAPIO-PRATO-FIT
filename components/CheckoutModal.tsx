@@ -56,6 +56,62 @@ interface ApiErrorResponse {
   error?: string;
 }
 
+const digitsOnly = (value: string) => value.replace(/\D/g, '');
+
+const getInstallmentOptions = (total: number) => total < 10
+  ? [1]
+  : [1, 2, 3].filter((count) => total / count >= 5);
+
+interface TokenizationErrorDetail {
+  code: string;
+  description: string;
+}
+
+const getTokenizationErrorDetails = (error: unknown): TokenizationErrorDetail[] => {
+  const candidates: unknown[] = [];
+  if (Array.isArray(error)) {
+    candidates.push(...error);
+  } else if (error && typeof error === 'object') {
+    const record = error as Record<string, unknown>;
+    if (Array.isArray(record.cause)) candidates.push(...record.cause);
+    else if (record.cause && typeof record.cause === 'object') candidates.push(record.cause);
+    candidates.push(error);
+  } else if (error instanceof Error) {
+    candidates.push(error);
+  }
+
+  return candidates.flatMap((candidate) => {
+    if (!candidate || typeof candidate !== 'object') return [];
+    const detail = candidate as Record<string, unknown>;
+    const code = typeof detail.code === 'string' || typeof detail.code === 'number'
+      ? String(detail.code)
+      : '';
+    const description = [detail.description, detail.message]
+      .find((value): value is string => typeof value === 'string' && value.length > 0) ?? '';
+    return code || description ? [{ code, description }] : [];
+  });
+};
+
+const getTokenizationErrorMessage = (details: TokenizationErrorDetail[]) => {
+  const errorText = details.map(({ code, description }) => `${code} ${description}`).join(' ').toLowerCase();
+  if (/invalid_card_number|card.?number|n[uú]mero.*cart[aã]o/.test(errorText) || /\b205\b/.test(errorText)) {
+    return 'O Mercado Pago não aceitou o número do cartão. Confira os dígitos e tente novamente.';
+  }
+  if (/invalid_expir|invalid_expiry|expiration|expiry|validade/.test(errorText) || /\b208\b|\b209\b/.test(errorText)) {
+    return 'O Mercado Pago não aceitou a validade. Confira o mês e o ano do cartão.';
+  }
+  if (/invalid_cpf|identification_number|identification.*number|\bcpf\b/.test(errorText) || /\b213\b/.test(errorText)) {
+    return 'O Mercado Pago não aceitou o CPF. Confira os 11 dígitos do titular.';
+  }
+  if (/invalid_security_code|security.?code|\bcvv\b/.test(errorText) || /\b224\b/.test(errorText)) {
+    return 'O Mercado Pago não aceitou o CVV. Confira o código de segurança.';
+  }
+  if (/cardholder|card.?holder|holder.?name/.test(errorText) || /\b221\b/.test(errorText)) {
+    return 'Confira o nome impresso no cartão.';
+  }
+  return 'O Mercado Pago não conseguiu validar o cartão. Confira os dados e tente novamente.';
+};
+
 const readApiResponse = async <T,>(response: Response): Promise<T> => {
   let payload: T & ApiErrorResponse;
   try {
@@ -262,6 +318,17 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
             setDeliveryFee(price);
       }
   }, [fulfillmentType, selectedNeighborhood, freeDelivery]);
+
+  useEffect(() => {
+    if (!selectedKit) return;
+    const complementsTotal = items.reduce((total, item) => {
+      const complementUnitPrice = (item.selectedComplements ?? [])
+        .reduce((complementTotal, complement) => complementTotal + complement.preco, 0);
+      return total + complementUnitPrice * item.quantity;
+    }, 0);
+    const availableOptions = getInstallmentOptions(selectedKit.price + complementsTotal + deliveryFee);
+    if (!availableOptions.includes(installments)) setInstallments(1);
+  }, [selectedKit, items, deliveryFee, installments]);
 
   useEffect(() => {
     if (isOpen && paymentStatus !== 'pending') {
@@ -659,11 +726,15 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
       return;
     }
 
+    let normalizedExpiryMonth = '';
+    let normalizedExpiryYear = '';
     if (paymentMethod === 'card') {
-      const cardDigits = cardNumber.replace(/\D/g, '');
-      const cpfDigits = cpf.replace(/\D/g, '');
-      const month = Number(expirationMonth);
-      const year = Number(expirationYear);
+      const cardDigits = digitsOnly(cardNumber);
+      const cpfDigits = digitsOnly(cpf);
+      const monthDigits = digitsOnly(expirationMonth);
+      const yearDigits = digitsOnly(expirationYear);
+      const month = Number(monthDigits);
+      const year = yearDigits.length === 2 ? 2000 + Number(yearDigits) : Number(yearDigits);
       const now = new Date();
       const currentYear = now.getFullYear();
       const currentMonth = now.getMonth() + 1;
@@ -671,12 +742,36 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
         setCardError('O pagamento com cartão não está configurado. Confira a chave pública do Mercado Pago.');
         return;
       }
-      if (cardDigits.length < 13 || cardDigits.length > 19 || !cardholderName.trim()
-        || month < 1 || month > 12 || year < currentYear || (year === currentYear && month < currentMonth)
-        || ![3, 4].includes(securityCode.replace(/\D/g, '').length) || cpfDigits.length !== 11) {
-        setCardError('Confira os dados do cartão, a validade e o CPF.');
+      if (cardDigits.length < 13 || cardDigits.length > 19) {
+        setCardError('Confira o número do cartão.');
         return;
       }
+      if (!cardholderName.trim()) {
+        setCardError('Informe o nome impresso no cartão.');
+        return;
+      }
+      if (!/^\d{1,2}$/.test(monthDigits) || month < 1 || month > 12) {
+        setCardError('Informe um mês de validade entre 01 e 12.');
+        return;
+      }
+      if (!/^(?:\d{2}|\d{4})$/.test(yearDigits)) {
+        setCardError('Informe o ano da validade com 2 ou 4 dígitos.');
+        return;
+      }
+      if (year < currentYear || (year === currentYear && month < currentMonth)) {
+        setCardError('A validade informada já passou.');
+        return;
+      }
+      if (![3, 4].includes(digitsOnly(securityCode).length)) {
+        setCardError('Confira o código de segurança (CVV).');
+        return;
+      }
+      if (cpfDigits.length !== 11) {
+        setCardError('Informe um CPF com 11 dígitos.');
+        return;
+      }
+      normalizedExpiryMonth = String(month).padStart(2, '0');
+      normalizedExpiryYear = String(year % 100).padStart(2, '0');
     }
 
     setIsSending(true);
@@ -698,16 +793,27 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
     try {
       let cardToken: Awaited<ReturnType<typeof tokenizeCard>> | null = null;
       if (paymentMethod === 'card') {
-        cardBin = cardNumber.replace(/\D/g, '').slice(0, 6);
-        cardToken = await tokenizeCard(MP_PUBLIC_KEY, {
-          cardNumber: cardNumber.replace(/\D/g, ''),
-          cardholderName: cardholderName.trim(),
-          cardExpirationMonth: expirationMonth.padStart(2, '0'),
-          cardExpirationYear: expirationYear,
-          securityCode: securityCode.replace(/\D/g, ''),
-          identificationType: 'CPF',
-          identificationNumber: cpf.replace(/\D/g, ''),
-        });
+        const cardDigits = digitsOnly(cardNumber);
+        cardBin = cardDigits.slice(0, 6);
+        try {
+          cardToken = await tokenizeCard(MP_PUBLIC_KEY, {
+            cardNumber: cardDigits,
+            cardholderName: cardholderName.trim(),
+            cardExpirationMonth: normalizedExpiryMonth,
+            cardExpirationYear: normalizedExpiryYear,
+            securityCode: digitsOnly(securityCode),
+            identificationType: 'CPF',
+            identificationNumber: digitsOnly(cpf),
+          });
+        } catch (tokenError) {
+          const details = getTokenizationErrorDetails(tokenError);
+          console.error('Erro real de tokenização do Mercado Pago:', details.length ? details : [{
+            code: '',
+            description: tokenError instanceof Error ? tokenError.message : 'O SDK não retornou detalhes do erro.',
+          }]);
+          setCardError(getTokenizationErrorMessage(details));
+          return;
+        }
         const sdkMethodId = cardToken.payment_method_id?.toLowerCase();
         const binFallback = cardBin.startsWith('4') ? 'visa' : cardBin.startsWith('5') ? 'master' : undefined;
         paymentMethodId = sdkMethodId === 'visa' || sdkMethodId === 'master' ? sdkMethodId : binFallback;
@@ -774,7 +880,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
           cliente: customer,
           token_cartao: cardToken?.id,
           payment_method_id: paymentMethodId,
-          parcelas: installments,
+          parcelas: getInstallmentOptions(totalPrice).includes(installments) ? installments : 1,
         };
       const paymentResponse = await fetch(`${API_URL}/api/pagamento/${paymentEndpoint}`, {
         method: 'POST',
@@ -1209,10 +1315,10 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 </label>
                 <div className="grid grid-cols-2 gap-3">
                   <label className="block text-sm font-medium text-slate-700">
-                    Validade (MM/AAAA)
+                    Validade (MM/AA ou MM/AAAA)
                     <div className="mt-1 flex gap-2">
                       <input inputMode="numeric" autoComplete="off" value={expirationMonth} onChange={(event) => setExpirationMonth(event.target.value.replace(/\D/g, '').slice(0, 2))} className="min-h-11 w-full rounded-lg border border-slate-300 px-3" placeholder="MM" />
-                      <input inputMode="numeric" autoComplete="off" value={expirationYear} onChange={(event) => setExpirationYear(event.target.value.replace(/\D/g, '').slice(0, 4))} className="min-h-11 w-full rounded-lg border border-slate-300 px-3" placeholder="AAAA" />
+                      <input inputMode="numeric" autoComplete="off" value={expirationYear} onChange={(event) => setExpirationYear(event.target.value.replace(/\D/g, '').slice(0, 4))} className="min-h-11 w-full rounded-lg border border-slate-300 px-3" placeholder="AA ou AAAA" />
                     </div>
                   </label>
                   <label className="block text-sm font-medium text-slate-700">
@@ -1226,14 +1332,20 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 </label>
                 <label className="block text-sm font-medium text-slate-700">
                   Parcelas
-                  <select value={installments} onChange={(event) => setInstallments(Number(event.target.value))} className="mt-1 min-h-11 w-full rounded-lg border border-slate-300 bg-white px-3">
-                    {[1, 2, 3].map((numberOfInstallments) => {
-                      const installmentValue = totalPrice / numberOfInstallments;
-                      return <option key={numberOfInstallments} value={numberOfInstallments}>
-                        {numberOfInstallments}x {numberOfInstallments === 1 ? 'sem juros' : ''} de {installmentValue.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
-                      </option>;
-                    })}
-                  </select>
+                  {totalPrice < 10 ? (
+                    <span className="mt-1 flex min-h-11 items-center rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm text-slate-700">
+                      Pagamento à vista · 1x de {totalPrice.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                    </span>
+                  ) : (
+                    <select value={installments} onChange={(event) => setInstallments(Number(event.target.value))} className="mt-1 min-h-11 w-full rounded-lg border border-slate-300 bg-white px-3">
+                      {getInstallmentOptions(totalPrice).map((numberOfInstallments) => {
+                        const installmentValue = totalPrice / numberOfInstallments;
+                        return <option key={numberOfInstallments} value={numberOfInstallments}>
+                          {numberOfInstallments}x {numberOfInstallments === 1 ? 'à vista' : ''} de {installmentValue.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                        </option>;
+                      })}
+                    </select>
+                  )}
                 </label>
                 {!sdkReady && !cardError && <p className="text-sm text-slate-500">Carregando pagamento seguro...</p>}
                 {cardError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{cardError}</p>}
