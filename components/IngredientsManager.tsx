@@ -4,6 +4,7 @@ import { Package, Plus, AlertTriangle, TrendingDown, Search, Upload, Camera, Spa
 import { recipeOCRService } from '../services/recipeOCRService';
 import { invoiceOCRService } from '../services/invoiceOCRService';
 import { nfceService } from '../services/nfceService';
+import { getApiUrl } from '../services/apiUrl';
 // import QRCodeScanner from './QRCodeScanner'; // Removido temporariamente
 
 interface Ingredient {
@@ -30,7 +31,7 @@ interface Recipe {
   portionSize?: number;
 }
 
-const API_URL = (import.meta as any).env?.VITE_API_URL || 'http://localhost:3001';
+const API_URL = getApiUrl();
 
 const IngredientsManager: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const [ingredients, setIngredients] = useState<Ingredient[]>([]);

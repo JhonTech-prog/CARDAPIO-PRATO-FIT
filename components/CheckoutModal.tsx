@@ -6,6 +6,7 @@ import { DELIVERY_ZONES, PICKUP_INFO } from '../constants';
 import { ErpApiError, erpService, isErpConfigured, StockReservation } from '../services/erpService';
 import { HORARIO_ALMOCO, PRATOS_QUENTES } from '../data/ofertas';
 import { loadMercadoPagoSdk, tokenizeCard } from '../services/mercadoPagoSdk';
+import { getApiUrl } from '../services/apiUrl';
 import PinInput from './PinInput';
 import {
   authorizeCustomerDevice,
@@ -33,13 +34,14 @@ interface CheckoutModalProps {
   selectedKit: KitDefinition | null;
   isOfferCheckout?: boolean;
   freeDelivery?: boolean;
+  onPaymentApproved?: () => void;
 }
 
 type FulfillmentType = 'delivery' | 'pickup';
 type PaymentMethod = 'mp-pix' | 'card' | 'manual';
 type PaymentStatus = 'idle' | 'pending' | 'approved' | 'rejected';
 
-const API_URL = import.meta.env.DEV ? window.location.origin : import.meta.env.VITE_API_URL || window.location.origin;
+const API_URL = getApiUrl();
 const MP_PUBLIC_KEY = import.meta.env.VITE_MP_PUBLIC_KEY || import.meta.env.MP_PUBLIC_KEY || '';
 
 interface PaymentResponse {
@@ -67,7 +69,15 @@ const readApiResponse = async <T,>(response: Response): Promise<T> => {
   return payload;
 };
 
-const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, selectedKit, isOfferCheckout = false, freeDelivery = false }) => {
+const CheckoutModal: React.FC<CheckoutModalProps> = ({
+  isOpen,
+  onClose,
+  items,
+  selectedKit,
+  isOfferCheckout = false,
+  freeDelivery = false,
+  onPaymentApproved,
+}) => {
   const [fulfillmentType, setFulfillmentType] = useState<FulfillmentType>('delivery');
   const [name, setName] = useState('');
   const [cep, setCep] = useState('');
@@ -138,6 +148,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
   const lastLookupWhatsapp = useRef('');
   const customerPhoneForFields = useRef('');
   const savedCustomerOrderCode = useRef('');
+  const clearedCartOrderCode = useRef('');
   const nameInputRef = useRef<HTMLInputElement>(null);
 
   const clearCustomerFields = () => {
@@ -385,6 +396,13 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({ isOpen, onClose, items, s
     savedCustomerOrderCode.current = orderCode;
     void persistCustomerForOrder(orderCode, paymentId);
   }, [isOpen, paymentStatus, paymentMethod, saveCustomerForNext, orderCode, paymentId]);
+
+  useEffect(() => {
+    if (!isOpen || paymentStatus !== 'approved' || paymentMethod === 'manual' || !orderCode
+      || clearedCartOrderCode.current === orderCode) return;
+    clearedCartOrderCode.current = orderCode;
+    onPaymentApproved?.();
+  }, [isOpen, paymentStatus, paymentMethod, orderCode, onPaymentApproved]);
 
   const normalizeText = (text: string) => {
     return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();

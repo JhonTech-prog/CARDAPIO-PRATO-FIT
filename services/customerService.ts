@@ -1,3 +1,5 @@
+import { getApiUrl } from './apiUrl';
+
 export interface CustomerAddress {
   rua: string;
   numero: string;
@@ -29,9 +31,7 @@ export interface AdminCustomer {
   ultima_compra: string | null;
 }
 
-const API_URL = import.meta.env.DEV
-  ? window.location.origin
-  : import.meta.env.VITE_API_URL || window.location.origin;
+const API_URL = getApiUrl();
 const CUSTOMER_STORAGE_KEY = 'pratofit_cliente';
 const CUSTOMER_CARD_STORAGE_KEY = 'pratofit_cartao_mascarado';
 const CUSTOMER_SESSION_KEY = 'pratofit_cliente_session';

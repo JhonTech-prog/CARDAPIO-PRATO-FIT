@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Printer } from 'lucide-react';
 import { PICKUP_INFO } from '../constants';
+import { getApiUrl } from '../services/apiUrl';
 
-const API_URL = import.meta.env.DEV ? window.location.origin : import.meta.env.VITE_API_URL || window.location.origin;
+const API_URL = getApiUrl();
 
 interface ReceiptItem {
   title: string;

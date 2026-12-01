@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { CheckCircle, XCircle, Loader } from 'lucide-react';
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import { getApiUrl } from '../services/apiUrl';
 
-const API_URL = (import.meta as any).env?.VITE_API_URL || 'http://localhost:3001';
+const API_URL = getApiUrl();
 const GEMINI_API_KEY = (import.meta as any).env?.VITE_GEMINI_API_KEY || 'AIzaSyAJFkOo6CVhInYzaJTEui15MRv_xfVqCBw';
 
 const MobileStockEntry: React.FC = () => {

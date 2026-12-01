@@ -33,11 +33,8 @@ Clicar em **Create Web Service**
 - Aguardar build (3-5 min)
 - URL será algo como: `https://pratofit-backend.onrender.com`
 
-### **5. Atualizar Frontend**
-No Vercel, atualizar variável:
-```
-VITE_API_URL = https://pratofit-backend.onrender.com
-```
+### **5. Encaminhar chamadas do Frontend**
+O frontend usa a origem atual e chama `/api`. O arquivo `vercel.json` encaminha `/api/*` para `https://pratofit-backend.onrender.com/api/*`; se o serviço Render tiver outro endereço, atualize esse destino e publique novamente o frontend. `VITE_API_URL` não deve apontar para localhost na produção.
 
 ---
 

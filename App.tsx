@@ -16,6 +16,7 @@ import AdminPanel from './components/AdminPanel';
 import MobileStockEntry from './components/MobileStockEntry';
 import OfertasDoDia, { horarioAlmocoStatus } from './components/OfertasDoDia';
 import CustomerAccountModal from './components/CustomerAccountModal';
+import OrderManager from './components/OrderManager';
 import { adminLogin, clearAdminSession } from './services/customerService';
 import { HORARIO_ALMOCO, KIT_5, KIT_20, PRATOS_PARA_KIT_20, PRATOS_QUENTES } from './data/ofertas';
 import {
@@ -29,14 +30,44 @@ import {
   saveStoreStatus,
   StoreStatus,
 } from './data/adminSettings';
-import { ShoppingBag, Search, ArrowLeft, PackageCheck, Lock, ShieldCheck, UserRound, ChevronLeft, ChevronRight } from 'lucide-react';
+import { ShoppingBag, Search, ArrowLeft, PackageCheck, Lock, ShieldCheck, UserRound, ChevronLeft, ChevronRight, Minus, Plus } from 'lucide-react';
 
 const OFERTAS_STORAGE_KEY = 'pratofit-ofertas-status';
+const CART_STORAGE_KEY = 'pratofit-carrinho';
 const STATUS_OFERTAS_PADRAO: Record<string, boolean> = {
   [KIT_5.id]: KIT_5.ativo,
   [KIT_20.id]: KIT_20.ativo,
   ...Object.fromEntries(PRATOS_PARA_KIT_20.map((prato) => [prato.id, prato.ativo])),
   ...Object.fromEntries(PRATOS_QUENTES.map((prato) => [prato.id, prato.ativo])),
+};
+
+interface CheckoutSnapshot {
+  items: CartItem[];
+  selectedKit: KitDefinition | null;
+  isOfferCheckout: boolean;
+  freeDelivery: boolean;
+}
+
+const mergeCartItems = (current: CartItem[], nextItem: CartItem): CartItem[] => {
+  const existing = current.find((item) => item.id === nextItem.id);
+  if (existing) {
+    return current.map((item) => item.id === nextItem.id
+      ? { ...item, quantity: item.quantity + nextItem.quantity }
+      : item);
+  }
+  return [...current, nextItem];
+};
+
+const offerDefinitionForItems = (items: CartItem[]): KitDefinition => {
+  const totalMeals = items.reduce((total, item) => total + item.quantity, 0);
+  const price = items.reduce((total, item) => total + (item.basePrice ?? item.price) * item.quantity, 0);
+  return {
+    id: 'ofertas-do-dia',
+    name: 'Ofertas do Dia',
+    totalMeals,
+    price,
+    pricePerMeal: totalMeals ? price / totalMeals : 0,
+  };
 };
 
 const getLocalMenuItems = (): MenuItem[] => {
@@ -154,8 +185,13 @@ const App: React.FC = () => {
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [addedItemName, setAddedItemName] = useState<string | null>(null);
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
+  const [checkoutSnapshot, setCheckoutSnapshot] = useState<CheckoutSnapshot | null>(null);
   const [isLimitModalOpen, setIsLimitModalOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const isOrderManagerRoute = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    return window.location.pathname.replace(/\/+$/, '') === '/gestor';
+  }, []);
   const isReceiptRoute = useMemo(() => {
     if (typeof window === 'undefined') return false;
     return window.location.pathname.startsWith('/receipt');
@@ -386,15 +422,7 @@ const App: React.FC = () => {
 
   const addOfferToCart = (item: CartItem) => {
     setCartMode('offers');
-    setOfferCartItems((previous) => {
-      const existing = previous.find((cartItem) => cartItem.id === item.id);
-      if (existing) {
-        return previous.map((cartItem) => cartItem.id === item.id
-          ? { ...cartItem, quantity: cartItem.quantity + item.quantity }
-          : cartItem);
-      }
-      return [...previous, item];
-    });
+    setOfferCartItems((previous) => mergeCartItems(previous, item));
   };
 
   const updateOfferQuantity = (id: string, delta: number) => {
@@ -473,6 +501,81 @@ const App: React.FC = () => {
     );
   };
 
+  const quickAddCatalogItem = (
+    item: MenuItem,
+    priceOverride = item.price,
+    promotionLabel?: string,
+  ) => {
+    const alreadyInCart = offerCartItems
+      .filter((cartItem) => (cartItem.sourceItemId ?? cartItem.id) === item.id)
+      .reduce((total, cartItem) => total + cartItem.quantity, 0);
+    if (!item.available || alreadyInCart >= item.stock) return;
+
+    const mandatoryComplements = (item.complements ?? []).filter(
+      (complement) => complement.ativo && complement.tipo === 'obrigatorio',
+    );
+    if (mandatoryComplements.length > 0) {
+      const requiredGroups = [...new Set(mandatoryComplements.map(
+        (complement) => complement.grupo?.trim() || 'Escolha obrigatória',
+      ))];
+      const expectedTitle = promotionLabel ? `${item.title} - ${promotionLabel}` : item.title;
+      const previousSelection = [...offerCartItems].reverse().find((cartItem) =>
+        (cartItem.sourceItemId ?? cartItem.id) === item.id
+        && cartItem.title === expectedTitle
+        && (cartItem.basePrice ?? cartItem.price) === priceOverride
+        && requiredGroups.every((group) => cartItem.selectedComplements?.some(
+          (complement) => complement.tipo === 'obrigatorio'
+            && (complement.grupo?.trim() || 'Escolha obrigatória') === group,
+        )),
+      );
+      if (previousSelection) {
+        addOfferToCart({ ...previousSelection, quantity: 1 });
+        return;
+      }
+      openCatalogDish(item, priceOverride, promotionLabel);
+      return;
+    }
+
+    const title = promotionLabel ? `${item.title} - ${promotionLabel}` : item.title;
+    const id = `${item.id}::${priceOverride}::${promotionLabel ?? ''}::[]::`;
+    addOfferToCart({
+      ...item,
+      id,
+      title,
+      price: priceOverride,
+      basePrice: priceOverride,
+      sourceItemId: item.id,
+      quantity: 1,
+      selectedComplements: [],
+      itemObservation: '',
+    });
+  };
+
+  const quickAddFeaturedItem = (item: MenuItem) => {
+    const featured = featuredItems.find((entry) => entry.item.id === item.id);
+    if (!featured) return;
+    quickAddCatalogItem(
+      featured.item,
+      featured.finalPrice,
+      featured.hasDiscount ? 'Promoção Destaques' : undefined,
+    );
+  };
+
+  const getFeaturedCartQuantity = (item: MenuItem) => {
+    const featured = featuredItems.find((entry) => entry.item.id === item.id);
+    if (!featured) return 0;
+    const expectedTitle = featured.hasDiscount
+      ? `${item.title} - Promoção Destaques`
+      : item.title;
+    return offerCartItems
+      .filter((cartItem) =>
+        (cartItem.sourceItemId ?? cartItem.id) === item.id
+        && cartItem.title === expectedTitle
+        && (cartItem.basePrice ?? cartItem.price) === featured.finalPrice,
+      )
+      .reduce((total, cartItem) => total + cartItem.quantity, 0);
+  };
+
   const removeCatalogDish = (item: MenuItem) => {
     const lastMatchingSelection = [...offerCartItems].reverse().find(
       (cartItem) => (cartItem.sourceItemId ?? cartItem.id) === item.id,
@@ -480,15 +583,54 @@ const App: React.FC = () => {
     if (lastMatchingSelection) updateOfferQuantity(lastMatchingSelection.id, -1);
   };
 
+  const removeFeaturedDish = (item: MenuItem) => {
+    const featured = featuredItems.find((entry) => entry.item.id === item.id);
+    if (!featured) {
+      removeCatalogDish(item);
+      return;
+    }
+    const expectedTitle = featured.hasDiscount
+      ? `${item.title} - Promoção Destaques`
+      : item.title;
+    const selection = [...offerCartItems].reverse().find((cartItem) =>
+      (cartItem.sourceItemId ?? cartItem.id) === item.id
+      && cartItem.title === expectedTitle
+      && (cartItem.basePrice ?? cartItem.price) === featured.finalPrice,
+    );
+    if (selection) updateOfferQuantity(selection.id, -1);
+  };
+
+  const openCheckout = (snapshot?: CheckoutSnapshot) => {
+    const items = snapshot?.items ?? [...cartItemsForDisplay];
+    setCheckoutSnapshot(snapshot ?? {
+      items,
+      selectedKit: activeCartDefinition,
+      isOfferCheckout: cartMode === 'offers',
+      freeDelivery: cartMode === 'offers' && offerCartItems.some((item) => item.id === KIT_20.id),
+    });
+    setIsCartOpen(false);
+    setIsCheckoutOpen(true);
+  };
+
+  const closeCheckout = () => {
+    setIsCheckoutOpen(false);
+    setCheckoutSnapshot(null);
+  };
+
   const addToCart = (item: CartItem, checkoutNow = false) => {
     if (selectedDishContext === 'catalog') {
+      const nextItems = mergeCartItems(offerCartItems, item);
       addOfferToCart(item);
       setSelectedDish(null);
       setSelectedDishPromotionLabel(null);
       if (checkoutNow) {
         setAddedItemName(null);
-        setIsCartOpen(false);
-        setIsCheckoutOpen(true);
+        openCheckout({
+          items: nextItems,
+          selectedKit: offerDefinitionForItems(nextItems),
+          isOfferCheckout: true,
+          freeDelivery: nextItems.some((cartItem) => cartItem.id === KIT_20.id),
+        });
       } else {
         setAddedItemName(item.title);
       }
@@ -507,18 +649,19 @@ const App: React.FC = () => {
         setIsLimitModalOpen(true);
         return;
     }
-    setCartItems(prev => {
-      const existing = prev.find(i => i.id === item.id);
-      if (existing) return prev.map(i => i.id === item.id ? { ...i, quantity: i.quantity + item.quantity } : i);
-      return [...prev, item];
-    });
+    const nextItems = mergeCartItems(cartItems, item);
+    setCartItems(nextItems);
     setSelectedDish(null);
     setSelectedDishPromotionLabel(null);
     if (checkoutNow) {
       setAddedItemName(null);
       if (totalSelectedItems + item.quantity === selectedKit.totalMeals) {
-        setIsCartOpen(false);
-        setIsCheckoutOpen(true);
+        openCheckout({
+          items: nextItems,
+          selectedKit,
+          isOfferCheckout: false,
+          freeDelivery: false,
+        });
       } else {
         setIsCartOpen(true);
       }
@@ -580,8 +723,21 @@ const App: React.FC = () => {
       setIsCartOpen(true);
       return;
     }
+    openCheckout();
+  };
+
+  const clearCartAfterPayment = () => {
+    setCartItems([]);
+    setOfferCartItems([]);
+    setSelectedKit(null);
+    setCartMode('offers');
+    setAddedItemName(null);
     setIsCartOpen(false);
-    setIsCheckoutOpen(true);
+    try {
+      window.localStorage.removeItem(CART_STORAGE_KEY);
+    } catch (error) {
+      console.error('Não foi possível limpar o carrinho salvo neste navegador:', error);
+    }
   };
 
   const scrollToSection = (event: React.MouseEvent<HTMLAnchorElement>, targetId: string) => {
@@ -589,18 +745,25 @@ const App: React.FC = () => {
     document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  const renderCatalogCards = (items: MenuItem[], onSelect: (item: MenuItem) => void = openCatalogDish) => (
+  const renderCatalogCards = (
+    items: MenuItem[],
+    onSelect: (item: MenuItem) => void = openCatalogDish,
+    onQuickAdd: (item: MenuItem) => void = quickAddCatalogItem,
+    onRemove: (item: MenuItem) => void = removeCatalogDish,
+    getQuantity: (item: MenuItem) => number = (item) => offerCartItems
+      .filter((cartItem) => (cartItem.sourceItemId ?? cartItem.id) === item.id)
+      .reduce((total, cartItem) => total + cartItem.quantity, 0),
+  ) => (
     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
       {items.map((item) => {
-        const quantity = offerCartItems
-          .filter((cartItem) => (cartItem.sourceItemId ?? cartItem.id) === item.id)
-          .reduce((total, cartItem) => total + cartItem.quantity, 0);
+        const quantity = getQuantity(item);
         return (
           <MenuCard
             key={item.id}
             item={item}
             onSelect={onSelect}
-            onRemove={removeCatalogDish}
+            onQuickAdd={onQuickAdd}
+            onRemove={onRemove}
             isLimitReached={false}
             quantity={quantity}
             displayContext="catalog"
@@ -639,6 +802,10 @@ const App: React.FC = () => {
 
   if (isReceiptRoute) {
     return <ReceiptPage />;
+  }
+
+  if (isOrderManagerRoute) {
+    return <OrderManager />;
   }
 
   // Rota Mobile de Estoque
@@ -794,6 +961,9 @@ const App: React.FC = () => {
                   ? renderCatalogCards(
                     featuredItems.map(({ item, finalPrice }) => ({ ...item, price: finalPrice })),
                     openFeaturedDish,
+                    quickAddFeaturedItem,
+                    removeFeaturedDish,
+                    getFeaturedCartQuantity,
                   )
                   : <p className="rounded-2xl bg-slate-50 p-6 text-center text-slate-600">Nenhum destaque ainda - adicione no Admin &gt; Destaques.</p>}
               </>
@@ -878,31 +1048,61 @@ const App: React.FC = () => {
                       const discountPercent = hasDiscount
                         ? Math.round(((normalPrice - finalPrice) / normalPrice) * 100)
                         : 0;
+                      const quantity = getFeaturedCartQuantity(item);
+                      const totalProductQuantity = offerCartItems
+                        .filter((cartItem) => (cartItem.sourceItemId ?? cartItem.id) === item.id)
+                        .reduce((total, cartItem) => total + cartItem.quantity, 0);
 
                       return (
-                        <button
+                        <article
                           key={highlight.id}
-                          type="button"
-                          onClick={() => openFeaturedDish(item)}
                           className="basis-[80%] shrink-0 snap-start overflow-hidden rounded-2xl border border-slate-200 bg-white text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-lg sm:basis-[47%] lg:basis-[calc((100%_-_3rem)/4)]"
                         >
-                          <div className="relative h-48 bg-gradient-to-br from-emerald-950 to-emerald-700 sm:h-52">
-                            {imageUrl && <img src={imageUrl} alt={item.title} className="h-full w-full object-cover" />}
-                            {hasDiscount && (
-                              <span className="absolute right-3 top-3 rounded-full bg-red-600 px-3 py-1 text-sm font-black text-white shadow">
-                                -{discountPercent}% OFF
-                              </span>
-                            )}
-                          </div>
-                          <div className="space-y-2 p-4">
-                            <h2 className="line-clamp-2 min-h-12 font-black text-slate-900">{item.title}</h2>
-                            <p className="line-clamp-2 min-h-10 text-sm text-slate-600">{item.description}</p>
-                            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-                              <span className="text-lg font-black text-emerald-700">{moeda(finalPrice)}</span>
-                              {hasDiscount && <span className="text-sm font-bold text-slate-500 line-through">{moeda(normalPrice)}</span>}
+                          <button
+                            type="button"
+                            onClick={() => openFeaturedDish(item)}
+                            className="block w-full text-left"
+                            aria-label={`Ver detalhes de ${item.title}`}
+                          >
+                            <div className="relative h-48 bg-gradient-to-br from-emerald-950 to-emerald-700 sm:h-52">
+                              {imageUrl && <img src={imageUrl} alt={item.title} className="h-full w-full object-cover" />}
+                              {hasDiscount && (
+                                <span className="absolute right-3 top-3 rounded-full bg-red-600 px-3 py-1 text-sm font-black text-white shadow">
+                                  -{discountPercent}% OFF
+                                </span>
+                              )}
                             </div>
+                            <div className="space-y-2 p-4">
+                              <h2 className="line-clamp-2 min-h-12 font-black text-slate-900">{item.title}</h2>
+                              <p className="line-clamp-2 min-h-10 text-sm text-slate-600">{item.description}</p>
+                              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                                <span className="text-lg font-black text-emerald-700">{moeda(finalPrice)}</span>
+                                {hasDiscount && <span className="text-sm font-bold text-slate-500 line-through">{moeda(normalPrice)}</span>}
+                              </div>
+                            </div>
+                          </button>
+                          <div className="flex items-center justify-end gap-3 px-4 pb-4">
+                            <button
+                              type="button"
+                              onClick={() => removeFeaturedDish(item)}
+                              disabled={quantity === 0}
+                              aria-label={`Remover ${item.title} do carrinho`}
+                              className="flex h-9 w-9 items-center justify-center rounded-full border border-slate-200 text-slate-600 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                              <Minus size={17} />
+                            </button>
+                            <span className="min-w-5 text-center font-bold text-slate-800">{quantity}</span>
+                            <button
+                              type="button"
+                              onClick={() => quickAddFeaturedItem(item)}
+                              disabled={totalProductQuantity >= item.stock || !item.available}
+                              aria-label={`Adicionar ${item.title} ao carrinho`}
+                              className="flex h-9 w-9 items-center justify-center rounded-full bg-emerald-700 text-white disabled:cursor-not-allowed disabled:bg-slate-300"
+                            >
+                              <Plus size={17} />
+                            </button>
                           </div>
-                        </button>
+                        </article>
                       );
                     })}
                   </div>
@@ -1095,16 +1295,17 @@ const App: React.FC = () => {
         cartMode={cartMode}
         onChangeKit={() => { setSelectedKit(null); setShowFullMenu(true); }}
         onContinueShopping={continueShopping}
-        onCheckout={() => { setIsCartOpen(false); setIsCheckoutOpen(true); }}
+        onCheckout={() => openCheckout()}
         onClearCart={() => cartMode === 'offers' ? setOfferCartItems([]) : setCartItems([])}
       />
       <CheckoutModal
         isOpen={isCheckoutOpen}
-        onClose={() => setIsCheckoutOpen(false)}
-        items={cartItemsForDisplay}
-        selectedKit={activeCartDefinition}
-        isOfferCheckout={cartMode === 'offers'}
-        freeDelivery={cartMode === 'offers' && offerCartItems.some((item) => item.id === KIT_20.id)}
+        onClose={closeCheckout}
+        items={checkoutSnapshot?.items ?? cartItemsForDisplay}
+        selectedKit={checkoutSnapshot?.selectedKit ?? activeCartDefinition}
+        isOfferCheckout={checkoutSnapshot?.isOfferCheckout ?? cartMode === 'offers'}
+        freeDelivery={checkoutSnapshot?.freeDelivery ?? (cartMode === 'offers' && offerCartItems.some((item) => item.id === KIT_20.id))}
+        onPaymentApproved={clearCartAfterPayment}
       />
       <CustomerAccountModal isOpen={isCustomerAccountOpen} onClose={() => setIsCustomerAccountOpen(false)} />
       {selectedDish && (
@@ -1127,7 +1328,7 @@ const App: React.FC = () => {
           onClose={() => setAddedItemName(null)}
         />
       )}
-      {selectedKit && <LimitReachedModal isOpen={isLimitModalOpen} onClose={() => setIsLimitModalOpen(false)} onCheckout={() => { setIsLimitModalOpen(false); setIsCheckoutOpen(true); }} totalMeals={selectedKit.totalMeals} />}
+      {selectedKit && <LimitReachedModal isOpen={isLimitModalOpen} onClose={() => setIsLimitModalOpen(false)} onCheckout={() => { setIsLimitModalOpen(false); openCheckout(); }} totalMeals={selectedKit.totalMeals} />}
     </div>
   );
 };

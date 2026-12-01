@@ -1,9 +1,10 @@
 import React, { useState, useRef } from 'react';
 import { Camera, Key, CheckCircle, XCircle, Loader } from 'lucide-react';
 import { nfceService } from '../services/nfceService';
+import { getApiUrl } from '../services/apiUrl';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 
-const API_URL = (import.meta as any).env?.VITE_API_URL || 'http://localhost:3001';
+const API_URL = getApiUrl();
 const GEMINI_API_KEY = (import.meta as any).env?.VITE_GEMINI_API_KEY || 'AIzaSyAJFkOo6CVhInYzaJTEui15MRv_xfVqCBw';
 
 const MobileStockEntry: React.FC = () => {
@@ -486,8 +487,7 @@ ANALISE A IMAGEM:
       console.log('🔑 Chave:', key);
       
       // URL do backend (usa variável de ambiente ou fallback para Render)
-      const backendUrl = API_URL || 'https://cardapio-prato-fit.onrender.com';
-      const apiEndpoint = `${backendUrl}/api/nfce/fetch`;
+      const apiEndpoint = `${API_URL}/api/nfce/fetch`;
       
       console.log('🌐 Endpoint:', apiEndpoint);
       

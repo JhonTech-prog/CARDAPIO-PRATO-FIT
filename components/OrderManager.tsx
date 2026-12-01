@@ -1,0 +1,359 @@
+import React, { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { adminLogin, clearAdminSession } from '../services/customerService';
+import { getApiUrl } from '../services/apiUrl';
+
+const API_URL = getApiUrl();
+
+type OrderStatus = 'Novo' | 'Em preparo' | 'Pronto' | 'Entregue';
+
+interface ManagerOrderItem {
+  title: string;
+  quantity: number;
+  details?: string;
+}
+
+interface ManagerOrder {
+  _id: string;
+  orderCode: string;
+  status: OrderStatus;
+  customerName: string;
+  customerWhatsapp: string;
+  items: ManagerOrderItem[];
+  totalPrice: number;
+  paymentMethod: string;
+  createdAt: string;
+}
+
+const ORDER_STATUSES: OrderStatus[] = ['Novo', 'Em preparo', 'Pronto', 'Entregue'];
+
+const formatCurrency = (value: number) =>
+  Number(value || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+
+const paymentLabel = (method: string) => {
+  if (method === 'mp-pix') return 'Pix';
+  if (method === 'card') return 'Cartão';
+  return 'Pagamento manual';
+};
+
+const OrderManager: React.FC = () => {
+  const [adminToken, setAdminToken] = useState('');
+  const [password, setPassword] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [error, setError] = useState('');
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [isSoundEnabled, setIsSoundEnabled] = useState(false);
+  const [audioError, setAudioError] = useState('');
+  const [orders, setOrders] = useState<ManagerOrder[]>([]);
+  const [activeStatus, setActiveStatus] = useState<OrderStatus>('Novo');
+  const [updatingOrderId, setUpdatingOrderId] = useState('');
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const knownOrderIdsRef = useRef(new Set<string>());
+  const hasLoadedOrdersRef = useRef(false);
+  const originalTitleRef = useRef('');
+
+  const playAlert = useCallback(async () => {
+    try {
+      if (!window.AudioContext) {
+        setAudioError('Este navegador não oferece suporte ao alerta sonoro.');
+        return;
+      }
+      const context = audioContextRef.current ?? new window.AudioContext();
+      audioContextRef.current = context;
+      if (context.state === 'suspended') await context.resume();
+
+      let startAt = context.currentTime + 0.05;
+      for (let repetition = 0; repetition < 3; repetition += 1) {
+        for (const frequency of [660, 880]) {
+          const oscillator = context.createOscillator();
+          const volume = context.createGain();
+          oscillator.type = 'sine';
+          oscillator.frequency.setValueAtTime(frequency, startAt);
+          volume.gain.setValueAtTime(0.001, startAt);
+          volume.gain.exponentialRampToValueAtTime(0.16, startAt + 0.025);
+          volume.gain.exponentialRampToValueAtTime(0.001, startAt + 0.15);
+          oscillator.connect(volume);
+          volume.connect(context.destination);
+          oscillator.start(startAt);
+          oscillator.stop(startAt + 0.16);
+          startAt += 0.2;
+        }
+        startAt += 0.25;
+      }
+      setAudioError('');
+    } catch (playError) {
+      console.error('Não foi possível tocar o alerta de pedidos:', playError);
+      setAudioError('Não foi possível tocar o alerta. Verifique as permissões de áudio do navegador.');
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!adminToken) return;
+    let active = true;
+
+    const fetchOrders = async () => {
+      try {
+        const response = await fetch(`${API_URL}/api/orders`, {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        });
+        const payload = await response.json() as { orders?: ManagerOrder[]; error?: string };
+        if (!response.ok) throw new Error(payload.error || `Falha ao carregar pedidos (${response.status}).`);
+        if (!Array.isArray(payload.orders)) throw new Error('O servidor retornou uma lista de pedidos inválida.');
+        if (!active) return;
+
+        const firstSuccessfulLoad = !hasLoadedOrdersRef.current;
+        const newOrders = payload.orders.filter((order) =>
+          order.status === 'Novo' && !knownOrderIdsRef.current.has(order._id),
+        );
+        payload.orders.forEach((order) => knownOrderIdsRef.current.add(order._id));
+        hasLoadedOrdersRef.current = true;
+        setOrders(payload.orders);
+        setError('');
+        if (!firstSuccessfulLoad && newOrders.length > 0 && isSoundEnabled) void playAlert();
+      } catch (fetchError) {
+        if (active) {
+          console.error('Não foi possível atualizar a lista de pedidos:', fetchError);
+          setError(fetchError instanceof Error ? fetchError.message : 'Não foi possível carregar os pedidos.');
+        }
+      }
+    };
+
+    void fetchOrders();
+    const intervalId = window.setInterval(() => void fetchOrders(), 5000);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, [adminToken, isSoundEnabled, playAlert]);
+
+  const newOrderCount = orders.filter((order) => order.status === 'Novo').length;
+
+  useEffect(() => {
+    originalTitleRef.current = document.title;
+    return () => {
+      document.title = originalTitleRef.current;
+    };
+  }, []);
+
+  useEffect(() => {
+    document.title = 'PratoFit - Gestor de pedidos';
+    if (newOrderCount === 0) {
+      return;
+    }
+
+    let showAlert = true;
+    const titleInterval = window.setInterval(() => {
+      document.title = showAlert
+        ? `🔔 ${newOrderCount} novo${newOrderCount === 1 ? '' : 's'} pedido${newOrderCount === 1 ? '' : 's'}!`
+        : 'PratoFit - Gestor de pedidos';
+      showAlert = !showAlert;
+    }, 750);
+    return () => {
+      window.clearInterval(titleInterval);
+      document.title = 'PratoFit - Gestor de pedidos';
+    };
+  }, [newOrderCount]);
+
+  useEffect(() => () => {
+    void audioContextRef.current?.close();
+  }, []);
+
+  const handleLogin = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setLoginError('');
+    setIsLoggingIn(true);
+    try {
+      const token = await adminLogin(password);
+      setAdminToken(token);
+      setPassword('');
+    } catch (loginFailure) {
+      setLoginError(loginFailure instanceof Error ? loginFailure.message : 'Não foi possível entrar no gestor.');
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const updateOrderStatus = async (order: ManagerOrder, status: OrderStatus) => {
+    setUpdatingOrderId(order._id);
+    setError('');
+    try {
+      const response = await fetch(`${API_URL}/api/orders/${encodeURIComponent(order._id)}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ status }),
+      });
+      const payload = await response.json() as { order?: ManagerOrder; error?: string };
+      if (!response.ok || !payload.order) {
+        throw new Error(payload.error || `Não foi possível atualizar o pedido (${response.status}).`);
+      }
+      const updatedOrder = payload.order;
+      setOrders((current) => current.map((item) => item._id === order._id ? updatedOrder : item));
+    } catch (updateError) {
+      console.error('Não foi possível atualizar o status do pedido:', updateError);
+      setError(updateError instanceof Error ? updateError.message : 'Não foi possível atualizar o pedido.');
+    } finally {
+      setUpdatingOrderId('');
+    }
+  };
+
+  const handleLogout = () => {
+    clearAdminSession();
+    setAdminToken('');
+    setOrders([]);
+    knownOrderIdsRef.current.clear();
+    hasLoadedOrdersRef.current = false;
+  };
+
+  if (!adminToken) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-slate-950 px-4 py-10">
+        <form onSubmit={handleLogin} className="w-full max-w-md rounded-3xl bg-white p-7 shadow-2xl sm:p-9">
+          <p className="text-xs font-black uppercase tracking-[0.2em] text-emerald-700">PratoFit</p>
+          <h1 className="mt-2 text-3xl font-black text-slate-900">Gestor de pedidos</h1>
+          <p className="mt-2 text-sm text-slate-600">Entre com a senha administrativa para acompanhar os pedidos.</p>
+          <label htmlFor="manager-password" className="mt-6 block text-sm font-bold text-slate-800">Senha do administrador</label>
+          <input
+            id="manager-password"
+            type="password"
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            autoComplete="current-password"
+            required
+            className="mt-2 min-h-12 w-full rounded-xl border border-slate-300 px-4 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100"
+          />
+          {loginError && <p role="alert" className="mt-3 text-sm font-semibold text-red-700">{loginError}</p>}
+          <button type="submit" disabled={isLoggingIn} className="mt-5 min-h-12 w-full rounded-xl bg-emerald-700 px-5 font-black text-white hover:bg-emerald-800 disabled:opacity-60">
+            {isLoggingIn ? 'Entrando...' : 'Entrar'}
+          </button>
+        </form>
+      </main>
+    );
+  }
+
+  const visibleOrders = orders.filter((order) => order.status === activeStatus);
+  const whatsappUrl = (value: string) => `https://wa.me/${value.replace(/\D/g, '')}`;
+  const orderTime = (value: string) => new Date(value).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+
+  return (
+    <main className="min-h-screen bg-slate-100 px-3 py-5 sm:px-6 sm:py-8">
+      <div className="mx-auto max-w-6xl">
+        <header className="flex flex-col gap-4 rounded-2xl bg-slate-950 p-5 text-white sm:flex-row sm:items-center sm:justify-between sm:p-7">
+          <div>
+            <p className="text-xs font-black uppercase tracking-[0.2em] text-emerald-300">PratoFit</p>
+            <h1 className="mt-1 text-2xl font-black sm:text-3xl">Gestor de pedidos</h1>
+            <p className="mt-1 text-sm text-slate-300">Atualização automática a cada 5 segundos.</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={() => { setIsSoundEnabled(true); void playAlert(); }} className="min-h-11 rounded-xl bg-emerald-600 px-4 text-sm font-bold hover:bg-emerald-500">
+              Ativar som
+            </button>
+            <button type="button" onClick={() => setIsSoundEnabled(false)} className="min-h-11 rounded-xl border border-slate-600 px-4 text-sm font-bold hover:bg-slate-800">
+              Silenciar
+            </button>
+            <button type="button" onClick={() => void playAlert()} className="min-h-11 rounded-xl border border-slate-600 px-4 text-sm font-bold hover:bg-slate-800">
+              Testar som
+            </button>
+            <button type="button" onClick={handleLogout} className="min-h-11 rounded-xl bg-white px-4 text-sm font-bold text-slate-900 hover:bg-slate-200">
+              Sair
+            </button>
+          </div>
+        </header>
+
+        {error && <p role="alert" className="mt-4 rounded-xl border border-red-200 bg-red-50 p-4 text-sm font-semibold text-red-800">{error}</p>}
+        {audioError && <p role="status" className="mt-3 rounded-xl bg-amber-50 p-3 text-sm font-semibold text-amber-900">{audioError}</p>}
+        <p className={`mt-4 inline-flex rounded-full px-3 py-1 text-sm font-bold ${isSoundEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-700'}`}>
+          {isSoundEnabled ? 'Alerta sonoro ativado' : 'Alerta sonoro silenciado'}
+        </p>
+
+        <nav aria-label="Status dos pedidos" className="mt-5 flex gap-2 overflow-x-auto pb-2">
+          {ORDER_STATUSES.map((status) => {
+            const count = orders.filter((order) => order.status === status).length;
+            return (
+              <button
+                type="button"
+                key={status}
+                onClick={() => setActiveStatus(status)}
+                className={`min-h-12 shrink-0 rounded-xl px-4 font-bold ${activeStatus === status ? 'bg-emerald-700 text-white' : 'bg-white text-slate-700 shadow-sm'}`}
+              >
+                {status}{status === 'Novo' && count > 0 && <span className="ml-2 rounded-full bg-red-600 px-2 py-0.5 text-xs text-white">{count}</span>}
+                {status !== 'Novo' && <span className="ml-2 text-xs opacity-70">{count}</span>}
+              </button>
+            );
+          })}
+        </nav>
+
+        <section className="mt-3 space-y-3">
+          {visibleOrders.length === 0 && (
+            <p className="rounded-2xl bg-white p-8 text-center font-medium text-slate-600">
+              Nenhum pedido em “{activeStatus}” no momento.
+            </p>
+          )}
+          {visibleOrders.map((order) => (
+            <article key={order._id} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-xl font-black text-slate-900">{order.orderCode}</h2>
+                    <span className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-bold text-emerald-800">{order.status}</span>
+                  </div>
+                  <p className="mt-2 font-bold text-slate-800">{order.customerName || 'Cliente'}</p>
+                  <a className="text-sm font-semibold text-emerald-700 underline" href={whatsappUrl(order.customerWhatsapp)} target="_blank" rel="noreferrer">
+                    WhatsApp: {order.customerWhatsapp}
+                  </a>
+                  <p className="mt-1 text-xs text-slate-500">{orderTime(order.createdAt)} · {paymentLabel(order.paymentMethod)}</p>
+                </div>
+                <p className="text-xl font-black text-emerald-800">{formatCurrency(order.totalPrice)}</p>
+              </div>
+
+              <ul className="mt-4 divide-y divide-slate-100 rounded-xl bg-slate-50 px-4">
+                {(order.items ?? []).map((item, index) => (
+                  <li key={`${order._id}-${index}`} className="py-3">
+                    <p className="font-bold text-slate-800">{item.quantity}x {item.title}</p>
+                    {item.details && <p className="mt-1 whitespace-pre-line text-sm text-slate-600">{item.details}</p>}
+                  </li>
+                ))}
+              </ul>
+
+              <div className="mt-4 flex flex-wrap gap-2">
+                {order.status === 'Novo' && (
+                  <button type="button" disabled={updatingOrderId === order._id} onClick={() => void updateOrderStatus(order, 'Em preparo')} className="min-h-11 rounded-xl bg-emerald-700 px-4 font-bold text-white disabled:opacity-60">
+                    Aceitar
+                  </button>
+                )}
+                {order.status === 'Em preparo' && (
+                  <button type="button" disabled className="min-h-11 rounded-xl bg-emerald-50 px-4 font-bold text-emerald-800">
+                    Em preparo
+                  </button>
+                )}
+                {order.status === 'Em preparo' && (
+                  <button type="button" disabled={updatingOrderId === order._id} onClick={() => void updateOrderStatus(order, 'Pronto')} className="min-h-11 rounded-xl bg-blue-700 px-4 font-bold text-white disabled:opacity-60">
+                    Pronto
+                  </button>
+                )}
+                {order.status === 'Pronto' && (
+                  <button type="button" disabled className="min-h-11 rounded-xl bg-blue-50 px-4 font-bold text-blue-800">
+                    Pronto
+                  </button>
+                )}
+                {order.status === 'Pronto' && (
+                  <button type="button" disabled={updatingOrderId === order._id} onClick={() => void updateOrderStatus(order, 'Entregue')} className="min-h-11 rounded-xl bg-slate-900 px-4 font-bold text-white disabled:opacity-60">
+                    Entregue
+                  </button>
+                )}
+                {order.status === 'Entregue' && (
+                  <button type="button" disabled className="min-h-11 rounded-xl bg-slate-100 px-4 font-bold text-slate-600">
+                    Entregue
+                  </button>
+                )}
+              </div>
+            </article>
+          ))}
+        </section>
+      </div>
+    </main>
+  );
+};
+
+export default OrderManager;

@@ -9,13 +9,14 @@ const moeda = (valor: number) =>
 interface MenuCardProps {
   item: MenuItem;
   onSelect: (item: MenuItem) => void;
+  onQuickAdd?: (item: MenuItem) => void;
   onRemove: (item: MenuItem) => void;
   isLimitReached: boolean;
   quantity: number;
   displayContext?: 'kit' | 'catalog';
 }
 
-const MenuCard: React.FC<MenuCardProps> = ({ item, onSelect, onRemove, isLimitReached, quantity, displayContext = 'kit' }) => {
+const MenuCard: React.FC<MenuCardProps> = ({ item, onSelect, onQuickAdd, onRemove, isLimitReached, quantity, displayContext = 'kit' }) => {
   const [imgError, setImgError] = useState(false);
   const isOutOfStock = !item.available || item.stock <= 0;
   const isLowStock = item.stock > 0 && item.stock <= 5;
@@ -67,18 +68,22 @@ const MenuCard: React.FC<MenuCardProps> = ({ item, onSelect, onRemove, isLimitRe
         </div>
       </button>
 
-      {quantity > 0 && <div className="absolute -left-2 -top-2 z-10 flex h-7 w-7 items-center justify-center rounded-full border-2 border-white bg-orange-500 text-xs font-black text-white shadow-lg">{quantity}</div>}
-      <div className="absolute -bottom-3 -right-2 z-10 flex gap-2">
-        {quantity > 0 && (
-          <button type="button" onClick={() => onRemove(item)} aria-label={`Remover ${item.title} do ${displayContext === 'kit' ? 'kit' : 'carrinho'}`} className="flex items-center justify-center rounded-full border border-slate-200 bg-white p-2.5 text-slate-500 shadow-xl transition-all hover:bg-red-50 hover:text-red-500 active:scale-90">
-            <Minus size={18} />
-          </button>
-        )}
+      <div className="mt-3 flex items-center justify-end gap-3">
         <button
           type="button"
-          onClick={() => onSelect(item)}
+          onClick={() => onRemove(item)}
+          disabled={quantity === 0}
+          aria-label={`Remover ${item.title} do ${displayContext === 'kit' ? 'kit' : 'carrinho'}`}
+          className="flex h-9 w-9 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 shadow-sm transition-all hover:bg-red-50 hover:text-red-500 active:scale-90 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <Minus size={18} />
+        </button>
+        <span className="min-w-5 text-center text-sm font-bold text-slate-800" aria-live="polite">{quantity}</span>
+        <button
+          type="button"
+          onClick={() => (onQuickAdd ?? onSelect)(item)}
           disabled={isOutOfStock || hasReachedStockLimit || isLimitReached}
-          aria-label={`Personalizar e adicionar ${item.title}`}
+          aria-label={`Adicionar ${item.title} ao carrinho`}
           className={`flex items-center justify-center rounded-full border p-2.5 shadow-xl transition-all ${isOutOfStock || hasReachedStockLimit || isLimitReached
             ? 'cursor-not-allowed border-slate-300 bg-slate-200 text-slate-400'
             : 'border-emerald-700 bg-emerald-600 text-white hover:scale-105 hover:bg-emerald-700 active:scale-90'}`}
