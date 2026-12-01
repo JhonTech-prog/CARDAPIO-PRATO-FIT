@@ -18,6 +18,12 @@ import OfertasDoDia, { horarioAlmocoStatus } from './components/OfertasDoDia';
 import CustomerAccountModal from './components/CustomerAccountModal';
 import OrderManager from './components/OrderManager';
 import { adminLogin, clearAdminSession } from './services/customerService';
+import {
+  fetchSharedHighlights,
+  fetchSharedMenu,
+  saveSharedHighlights,
+  saveSharedMenu,
+} from './services/adminCatalogService';
 import { HORARIO_ALMOCO, KIT_5, KIT_20, PRATOS_PARA_KIT_20, PRATOS_QUENTES } from './data/ofertas';
 import {
   DEFAULT_ADMIN_SETTINGS,
@@ -170,6 +176,12 @@ const App: React.FC = () => {
   const [cartItems, setCartItems] = useState<CartItem[]>([]);
   const [offerCartItems, setOfferCartItems] = useState<CartItem[]>([]);
   const featuredCarouselRef = useRef<HTMLDivElement>(null);
+  const menuSyncQueue = useRef<Promise<void>>(Promise.resolve());
+  const highlightsSyncQueue = useRef<Promise<void>>(Promise.resolve());
+  const [adminSyncError, setAdminSyncError] = useState('');
+  const [sharedMenuInitialized, setSharedMenuInitialized] = useState(false);
+  const [sharedHighlightsInitialized, setSharedHighlightsInitialized] = useState(false);
+  const [sharedCatalogLoaded, setSharedCatalogLoaded] = useState(false);
   const [cartMode, setCartMode] = useState<'kit' | 'offers'>('offers');
   const [showFullMenu, setShowFullMenu] = useState(false);
   const [categoryRouteSlug, setCategoryRouteSlug] = useState(categorySlugFromPath);
@@ -205,33 +217,62 @@ const App: React.FC = () => {
     fusoHorario: HORARIO_ALMOCO.fusoHorario,
   }));
 
-  const useLocalMenuFallback = () => {
-    const localSettings = loadAdminSettings();
-    setAdminSettings(localSettings);
-    setMenuItems(mergeSavedMenuItems(MENU_ITEMS, localSettings.menuItems, localSettings.excludedMenuIds));
-    setIsUsingLocalMenu(true);
-    console.warn('ERP indisponível, usando cardápio local');
-  };
-
   const loadMenu = async () => {
     setIsLoadingData(true);
-
+    setSharedCatalogLoaded(false);
+    const localSettings = loadAdminSettings();
+    let baseItems = MENU_ITEMS;
     try {
-      if (!isErpConfigured) {
-        useLocalMenuFallback();
-        return;
+      if (isErpConfigured) {
+        baseItems = await erpService.getOnlineMenu();
       }
-
-      const onlineItems = await erpService.getOnlineMenu();
-      const adminSettings = loadAdminSettings();
-      setAdminSettings(adminSettings);
-      setMenuItems(mergeSavedMenuItems(onlineItems, adminSettings.menuItems, adminSettings.excludedMenuIds));
-      setIsUsingLocalMenu(false);
-    } catch {
-      useLocalMenuFallback();
-    } finally {
-      setIsLoadingData(false);
+    } catch (error) {
+      console.error('ERP indisponível ao carregar a base do cardápio:', error);
     }
+
+    let sharedMenu = null;
+    try {
+      sharedMenu = await fetchSharedMenu();
+    } catch (error) {
+      console.error('Não foi possível carregar o cardápio compartilhado:', error);
+    }
+
+    let sharedHighlights = null;
+    try {
+      sharedHighlights = await fetchSharedHighlights();
+    } catch (error) {
+      console.error('Não foi possível carregar os destaques compartilhados:', error);
+    }
+
+    const menuIsShared = sharedMenu?.initialized === true;
+    const highlightsAreShared = sharedHighlights?.initialized === true;
+    const nextSettings = {
+      ...localSettings,
+      menuItems: menuIsShared ? sharedMenu.items : localSettings.menuItems,
+      excludedMenuIds: menuIsShared ? sharedMenu.excludedMenuIds : localSettings.excludedMenuIds,
+      highlights: highlightsAreShared ? sharedHighlights.highlights : localSettings.highlights,
+    };
+    if (menuIsShared || highlightsAreShared) {
+      try {
+        saveAdminSettings(nextSettings);
+      } catch (error) {
+        console.warn('O catálogo foi carregado do servidor, mas não pôde ser armazenado em cache local:', error);
+      }
+    }
+    setAdminSettings(nextSettings);
+    setMenuItems(mergeSavedMenuItems(
+      baseItems,
+      menuIsShared ? sharedMenu.items : localSettings.menuItems,
+      menuIsShared ? sharedMenu.excludedMenuIds : localSettings.excludedMenuIds,
+    ));
+    setSharedMenuInitialized(menuIsShared);
+    setSharedHighlightsInitialized(highlightsAreShared);
+    setSharedCatalogLoaded(true);
+    setIsUsingLocalMenu(!menuIsShared);
+    if (!menuIsShared) {
+      console.warn('Cardápio compartilhado ainda não inicializado ou indisponível; usando dados locais.');
+    }
+    setIsLoadingData(false);
   };
 
   useEffect(() => {
@@ -439,14 +480,51 @@ const App: React.FC = () => {
 
   const saveAdminMenuItems = (items: MenuItem[]) => {
     const itemIds = new Set(items.map((item) => item.id));
-    const currentSettings = loadAdminSettings();
+    const currentSettings = adminSettings;
     const removedIds = [...MENU_ITEMS, ...menuItems, ...currentSettings.menuItems]
       .filter((item) => !itemIds.has(item.id))
       .map((item) => item.id);
     const excludedMenuIds = [...new Set([...currentSettings.excludedMenuIds, ...removedIds])];
     saveAdminSettings({ ...currentSettings, menuItems: items, excludedMenuIds });
-    setAdminSettings(loadAdminSettings());
+    setAdminSettings((current) => ({ ...current, menuItems: items, excludedMenuIds }));
     setMenuItems(mergeSavedMenuItems(menuItems, items, excludedMenuIds));
+    if (adminSessionToken) {
+      menuSyncQueue.current = menuSyncQueue.current
+        .catch(() => undefined)
+        .then(async () => {
+          try {
+            await saveSharedMenu(items, excludedMenuIds, adminSessionToken);
+            setSharedMenuInitialized(true);
+            setAdminSyncError('');
+          } catch (error) {
+            console.error('Não foi possível sincronizar o cardápio:', error);
+            setAdminSyncError('Salvo localmente, sem sincronizar - verifique conexão');
+          }
+        });
+    }
+  };
+
+  const saveAdminHighlights = async (highlights: MenuHighlight[]) => {
+    const currentSettings = adminSettings;
+    const nextSettings = { ...currentSettings, highlights };
+    saveAdminSettings(nextSettings);
+    setAdminSettings((current) => ({ ...current, highlights }));
+    if (!adminSessionToken) return;
+
+    highlightsSyncQueue.current = highlightsSyncQueue.current
+      .catch(() => undefined)
+      .then(async () => {
+        await saveSharedHighlights(highlights, adminSessionToken);
+        setSharedHighlightsInitialized(true);
+        setAdminSyncError('');
+      });
+    try {
+      await highlightsSyncQueue.current;
+    } catch (error) {
+      console.error('Não foi possível sincronizar os destaques:', error);
+      setAdminSyncError('Salvo localmente, sem sincronizar - verifique conexão');
+      throw error;
+    }
   };
 
   const updateStoreStatus = (next: StoreStatus) => {
@@ -782,7 +860,9 @@ const App: React.FC = () => {
     setAdminLoginError('');
     try {
       const token = await adminLogin(adminPass);
+      await loadMenu();
       setAdminSessionToken(token);
+      setAdminSyncError('');
       setIsAdminMode(true);
       setAdminPass('');
     } catch (error) {
@@ -819,6 +899,12 @@ const App: React.FC = () => {
         items={menuItems} 
         adminToken={adminSessionToken}
         onSaveItems={saveAdminMenuItems}
+        onSaveHighlights={saveAdminHighlights}
+        sharedHighlights={adminSettings.highlights}
+        sharedMenuInitialized={sharedMenuInitialized}
+        sharedHighlightsInitialized={sharedHighlightsInitialized}
+        sharedCatalogLoaded={sharedCatalogLoaded}
+        syncError={adminSyncError}
         offerStatuses={offerStatuses}
         onToggleOffer={toggleOfferStatus}
         storeStatus={storeStatus}

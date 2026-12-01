@@ -47,7 +47,7 @@ const PORT = process.env.PORT || 3001;
 
 // Middlewares
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
 
 // Conexão MongoDB
 const MONGO_URI = process.env.MONGO_URI?.trim();
@@ -100,6 +100,52 @@ const orderSchema = new mongoose.Schema({
 });
 
 const Order = mongoose.model('Order', orderSchema);
+
+const menuEntrySchema = new mongoose.Schema({
+  id: { type: String, required: true },
+  title: { type: String, required: true },
+  description: { type: String, default: '' },
+  price: { type: Number, default: 0 },
+  imageUrl: { type: String, default: '' },
+  category: { type: String, default: '' },
+  categories: { type: [String], default: undefined },
+  complements: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  isActive: Boolean,
+  available: { type: Boolean, default: true },
+  isFeatured: Boolean,
+  discountPrice: Number,
+  externalProductId: String,
+  serving: String,
+  originalPrice: Number,
+  tags: { type: [String], default: [] },
+  stock: Number,
+}, { _id: false, strict: false });
+
+const highlightEntrySchema = new mongoose.Schema({
+  id: { type: String, required: true },
+  itemId: String,
+  menuItemId: String,
+  titulo: { type: String, default: '' },
+  subtitulo: { type: String, default: '' },
+  precoNormal: { type: Number, default: null },
+  precoDesconto: { type: Number, default: null },
+  ativo: { type: Boolean, default: false },
+  ordem: Number,
+  foto: String,
+  usarFotoPrato: Boolean,
+}, { _id: false, strict: false });
+
+const adminCatalogSchema = new mongoose.Schema({
+  key: { type: String, required: true, unique: true },
+  menuItems: { type: [menuEntrySchema], default: [] },
+  excludedMenuIds: { type: [String], default: [] },
+  menuInitialized: { type: Boolean, default: false },
+  highlights: { type: [highlightEntrySchema], default: [] },
+  highlightsInitialized: { type: Boolean, default: false },
+  updatedAt: { type: Date, default: Date.now },
+}, { collection: 'admin_catalog' });
+
+const AdminCatalog = mongoose.model('AdminCatalog', adminCatalogSchema);
 
 const customerSchema = new mongoose.Schema({
   nome: { type: String, required: true, trim: true },
@@ -364,6 +410,109 @@ app.post('/api/admin/login', (req, res) => {
     exp: Date.now() + 8 * 60 * 60 * 1000,
   }, adminSessionSecret);
   res.json({ access_token: token });
+});
+
+app.get('/api/menu', async (req, res) => {
+  try {
+    const catalog = await AdminCatalog.findOne({ key: 'main' }).lean();
+    return res.json({
+      success: true,
+      initialized: catalog?.menuInitialized === true,
+      items: catalog?.menuItems || [],
+      excludedMenuIds: catalog?.excludedMenuIds || [],
+    });
+  } catch (error) {
+    console.error('Erro ao carregar cardápio compartilhado:', error);
+    return res.status(500).json({ error: 'Não foi possível carregar o cardápio compartilhado.' });
+  }
+});
+
+app.post('/api/admin/menu', async (req, res) => {
+  if (!getAdminSession(req)) {
+    return res.status(401).json({ error: 'Sessão administrativa inválida ou expirada.' });
+  }
+  const { items, excludedMenuIds } = req.body || {};
+  if (!Array.isArray(items) || items.length > 1000
+    || !Array.isArray(excludedMenuIds)
+    || items.some((item) => !item || typeof item !== 'object' || Array.isArray(item)
+      || typeof item.id !== 'string' || !item.id.trim()
+      || typeof item.title !== 'string' || !item.title.trim()
+      || !Number.isFinite(Number(item.price)) || Number(item.price) < 0)) {
+    return res.status(400).json({ error: 'O cardápio enviado contém dados inválidos.' });
+  }
+  const ids = items.map((item) => item.id.trim());
+  if (new Set(ids).size !== ids.length
+    || excludedMenuIds.some((id) => typeof id !== 'string' || !id.trim())) {
+    return res.status(400).json({ error: 'Os identificadores do cardápio são inválidos ou duplicados.' });
+  }
+
+  try {
+    const catalog = await AdminCatalog.findOneAndUpdate(
+      { key: 'main' },
+      {
+        $set: {
+          menuItems: items,
+          excludedMenuIds: [...new Set(excludedMenuIds.map((id) => id.trim()))],
+          menuInitialized: true,
+          updatedAt: new Date(),
+        },
+      },
+      { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true },
+    );
+    return res.json({ success: true, count: catalog.menuItems.length });
+  } catch (error) {
+    console.error('Erro ao salvar cardápio compartilhado:', error);
+    return res.status(500).json({ error: 'Não foi possível sincronizar o cardápio com o servidor.' });
+  }
+});
+
+app.get('/api/highlights', async (req, res) => {
+  try {
+    const catalog = await AdminCatalog.findOne({ key: 'main' }).lean();
+    return res.json({
+      success: true,
+      initialized: catalog?.highlightsInitialized === true,
+      highlights: catalog?.highlights || [],
+    });
+  } catch (error) {
+    console.error('Erro ao carregar destaques compartilhados:', error);
+    return res.status(500).json({ error: 'Não foi possível carregar os destaques compartilhados.' });
+  }
+});
+
+app.post('/api/admin/highlights', async (req, res) => {
+  if (!getAdminSession(req)) {
+    return res.status(401).json({ error: 'Sessão administrativa inválida ou expirada.' });
+  }
+  const { highlights } = req.body || {};
+  if (!Array.isArray(highlights) || highlights.length > 8
+    || highlights.some((highlight) => !highlight || typeof highlight !== 'object' || Array.isArray(highlight)
+      || typeof highlight.id !== 'string' || !highlight.id.trim()
+      || typeof highlight.menuItemId !== 'string')) {
+    return res.status(400).json({ error: 'A lista de destaques enviada é inválida.' });
+  }
+  const ids = highlights.map((highlight) => highlight.id.trim());
+  if (new Set(ids).size !== ids.length) {
+    return res.status(400).json({ error: 'Os identificadores dos destaques são duplicados.' });
+  }
+
+  try {
+    await AdminCatalog.findOneAndUpdate(
+      { key: 'main' },
+      {
+        $set: {
+          highlights,
+          highlightsInitialized: true,
+          updatedAt: new Date(),
+        },
+      },
+      { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true },
+    );
+    return res.json({ success: true, count: highlights.length });
+  } catch (error) {
+    console.error('Erro ao salvar destaques compartilhados:', error);
+    return res.status(500).json({ error: 'Não foi possível sincronizar os destaques com o servidor.' });
+  }
 });
 
 // Envia código somente ao e-mail já cadastrado; a resposta não confirma se o WhatsApp existe.

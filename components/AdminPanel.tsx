@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -27,6 +27,12 @@ interface AdminPanelProps {
   items: MenuItem[];
   adminToken: string;
   onSaveItems: (items: MenuItem[]) => void;
+  onSaveHighlights: (highlights: MenuHighlight[]) => Promise<void>;
+  sharedHighlights: MenuHighlight[];
+  sharedMenuInitialized: boolean;
+  sharedHighlightsInitialized: boolean;
+  sharedCatalogLoaded: boolean;
+  syncError: string;
   onExit: () => void;
   offerStatuses: Record<string, boolean>;
   onToggleOffer: (id: string) => void;
@@ -68,6 +74,12 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   items,
   adminToken,
   onSaveItems,
+  onSaveHighlights,
+  sharedHighlights,
+  sharedMenuInitialized,
+  sharedHighlightsInitialized,
+  sharedCatalogLoaded,
+  syncError,
   onExit,
   offerStatuses,
   onToggleOffer,
@@ -76,7 +88,11 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
 }) => {
   const [aba, setAba] = useState<AdminTab>('cardapio');
   const [showIngredients, setShowIngredients] = useState(false);
-  const [settings, setSettings] = useState<AdminSettings>(loadAdminSettings);
+  const [settings, setSettings] = useState<AdminSettings>(() => ({
+    ...loadAdminSettings(),
+    highlights: sharedHighlights,
+  }));
+  const migrationAttempted = useRef(false);
   const [erro, setErro] = useState('');
   const [busca, setBusca] = useState('');
   const [categoria, setCategoria] = useState('Todas');
@@ -117,6 +133,32 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     };
   }, [aba, adminToken]);
 
+  useEffect(() => {
+    setSettings((current) => ({ ...current, highlights: sharedHighlights }));
+  }, [sharedHighlights]);
+
+  useEffect(() => {
+    if (!adminToken || !sharedCatalogLoaded || migrationAttempted.current) return;
+    migrationAttempted.current = true;
+    const localSettings = loadAdminSettings();
+    if (!sharedMenuInitialized && (localSettings.menuItems.length || localSettings.excludedMenuIds.length)) {
+      onSaveItems(items);
+    }
+    if (!sharedHighlightsInitialized && localSettings.highlights.length) {
+      void onSaveHighlights(localSettings.highlights).catch((error: unknown) => {
+        console.error('Não foi possível migrar os destaques locais:', error);
+      });
+    }
+  }, [
+    adminToken,
+    items,
+    onSaveHighlights,
+    onSaveItems,
+    sharedCatalogLoaded,
+    sharedHighlightsInitialized,
+    sharedMenuInitialized,
+  ]);
+
   const pratos = useMemo(
     () => unirPratos(items).filter((prato) => !settings.excludedMenuIds.includes(prato.id)),
     [items, settings.excludedMenuIds],
@@ -152,6 +194,11 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
       saveAdminSettings(next);
       setSettings(next);
       setErro('');
+      if (next.highlights !== settings.highlights) {
+        void onSaveHighlights(next.highlights).catch((error: unknown) => {
+          console.error('Não foi possível sincronizar os destaques:', error);
+        });
+      }
       return true;
     } catch (error) {
       console.error('Não foi possível salvar as configurações administrativas:', error);
@@ -651,6 +698,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
         </nav>
 
         {erro && <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-semibold text-red-800">{erro}</p>}
+        {syncError && <p role="status" className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm font-semibold text-amber-900">{syncError}</p>}
 
         <main className="rounded-2xl bg-white p-4 shadow-sm sm:p-6">
           {aba === 'cardapio' && (
