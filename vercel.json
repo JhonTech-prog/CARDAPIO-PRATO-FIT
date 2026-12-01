@@ -3,7 +3,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://pratofit-backend.onrender.com/api/:path*"
+      "destination": "https://cardapio-prato-fit-2lc1.onrender.com/api/:path*"
     },
     {
       "source": "/whatsapp",
