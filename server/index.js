@@ -6,7 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import axios from 'axios';
 import crypto from 'crypto';
-import bcrypt from 'bcrypt';
+import bcrypt from 'bcryptjs';
 import { ifoodService } from './ifoodService.js';
 import { Ingredient, Recipe, StockMovement } from './ingredientModels.js';
 import { ingredientService } from './ingredientService.js';
@@ -885,7 +885,7 @@ app.post('/api/orders', async (req, res) => {
     const order = new Order({
       orderCode,
       receiptToken,
-      status: 'pending_payment',
+      status: 'Novo',
       customerName: payload.customerName,
       customerWhatsapp: payload.customerWhatsapp,
       customerEmail: payload.customerEmail,
@@ -923,6 +923,58 @@ app.post('/api/orders', async (req, res) => {
   }
 });
 
+const ORDER_MANAGER_STATUSES = ['Novo', 'Em preparo', 'Pronto', 'Entregue'];
+
+app.get('/api/orders', async (req, res) => {
+  if (!getAdminSession(req)) {
+    return res.status(401).json({ error: 'Sessão administrativa inválida ou expirada.' });
+  }
+  try {
+    const orders = await Order.find({ status: { $in: ORDER_MANAGER_STATUSES } })
+      .select('orderCode status customerName customerWhatsapp items totalPrice paymentMethod createdAt')
+      .sort({ createdAt: -1 })
+      .limit(150)
+      .lean();
+    return res.json({ success: true, orders });
+  } catch (error) {
+    console.error('Erro ao carregar pedidos do gestor:', error);
+    return res.status(500).json({ error: 'Não foi possível carregar os pedidos.' });
+  }
+});
+
+app.patch('/api/orders/:id/status', async (req, res) => {
+  if (!getAdminSession(req)) {
+    return res.status(401).json({ error: 'Sessão administrativa inválida ou expirada.' });
+  }
+  const { status } = req.body || {};
+  if (!mongoose.isValidObjectId(req.params.id) || !ORDER_MANAGER_STATUSES.includes(status)) {
+    return res.status(400).json({ error: 'Pedido ou status inválido.' });
+  }
+  try {
+    const order = await Order.findByIdAndUpdate(
+      req.params.id,
+      { $set: { status } },
+      { new: true, runValidators: true },
+    )
+      .select('orderCode status customerName customerWhatsapp items totalPrice paymentMethod createdAt')
+      .lean();
+    if (!order) return res.status(404).json({ error: 'Pedido não encontrado.' });
+    return res.json({ success: true, order });
+  } catch (error) {
+    console.error('Erro ao atualizar status do pedido:', error);
+    return res.status(500).json({ error: 'Não foi possível atualizar o status do pedido.' });
+  }
+});
+
+const promoteOrderAfterApproval = async (orderId, status) => {
+  if (normalizeMercadoPagoStatus(status) !== 'approved' || !mongoose.isValidObjectId(orderId)) return;
+  try {
+    await Order.findByIdAndUpdate(orderId, { $set: { status: 'Novo' } });
+  } catch (error) {
+    console.error('Pagamento aprovado, mas não foi possível enviar o pedido ao gestor:', error);
+  }
+};
+
 // POST - Criar pagamento Pix no Mercado Pago
 app.post('/api/pagamento/pix', async (req, res) => {
   try {
@@ -941,6 +993,7 @@ app.post('/api/pagamento/pix', async (req, res) => {
       metadata: { order_id: String(validated.order._id) },
     }, crypto.createHash('sha256').update(`${validated.order.orderCode}:pix`).digest('hex'));
 
+    await promoteOrderAfterApproval(validated.order._id, payment.status);
     res.status(201).json({
       payment_id: payment.id,
       status: normalizeMercadoPagoStatus(payment.status),
@@ -1002,6 +1055,7 @@ app.post('/api/pagamento/cartao', async (req, res) => {
       metadata: { order_id: String(validated.order._id) },
     }, crypto.createHash('sha256').update(`${validated.order.orderCode}:card`).digest('hex'));
 
+    await promoteOrderAfterApproval(validated.order._id, payment.status);
     res.status(201).json({
       payment_id: payment.id,
       status: normalizeMercadoPagoStatus(payment.status),
@@ -1025,6 +1079,17 @@ app.get('/api/pagamento/status/:id', async (req, res) => {
       null,
       `/${encodeURIComponent(req.params.id)}`,
     );
+
+    if (normalizeMercadoPagoStatus(paymentById.status) === 'approved' && paymentById.external_reference) {
+      try {
+        await Order.findOneAndUpdate(
+          { orderCode: paymentById.external_reference },
+          { $set: { status: 'Novo' } },
+        );
+      } catch (error) {
+        console.error('Pagamento aprovado, mas não foi possível enviar o pedido ao gestor:', error);
+      }
+    }
 
     res.json({
       payment_id: paymentById.id,
