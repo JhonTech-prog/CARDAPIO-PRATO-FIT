@@ -71,12 +71,15 @@ const Product = mongoose.model('Product', productSchema);
 
 const orderSchema = new mongoose.Schema({
   orderCode: { type: String, required: true, unique: true },
+  code: { type: String, default: '', match: /^(?:|[0-9]{4})$/ },
   receiptToken: { type: String, required: true, unique: true },
   createdAt: { type: Date, default: Date.now },
-  status: { type: String, default: 'confirmed' },
+  status: { type: String, default: 'aguardando_pagamento' },
   customerName: String,
   customerWhatsapp: String,
+  customerPhone: String,
   customerEmail: String,
+  customerAddress: String,
   fulfillmentType: String,
   cep: String,
   address: String,
@@ -90,16 +93,30 @@ const orderSchema = new mongoose.Schema({
   selectedKitPrice: Number,
   deliveryFee: Number,
   totalPrice: Number,
+  total: Number,
   paymentMethod: String,
   observation: String,
   lowStockWarning: Boolean,
   orderAlert: String,
   reservationId: String,
   reservationExpiresAt: String,
-  items: [{ title: String, quantity: Number, details: String }]
+  items: [{
+    title: String,
+    quantity: Number,
+    price: { type: Number, default: 0 },
+    complements: { type: [mongoose.Schema.Types.Mixed], default: [] },
+    details: String,
+  }]
 });
 
 const Order = mongoose.model('Order', orderSchema);
+
+const openOrderCodeSchema = new mongoose.Schema({
+  code: { type: String, required: true, unique: true },
+  orderId: { type: mongoose.Schema.Types.ObjectId, required: true, unique: true },
+}, { collection: 'open_order_codes' });
+
+const OpenOrderCode = mongoose.model('OpenOrderCode', openOrderCodeSchema);
 
 const menuEntrySchema = new mongoose.Schema({
   id: { type: String, required: true },
@@ -1030,14 +1047,59 @@ app.post('/api/orders', async (req, res) => {
     const payload = req.body;
     const receiptToken = crypto.randomUUID();
     const orderCode = `PF${Date.now()}`;
+    const catalog = await AdminCatalog.findOne({ key: 'main' }).select('menuItems').lean();
+    const catalogItems = catalog?.menuItems || [];
+    const items = (Array.isArray(payload.items) ? payload.items : []).map((item) => {
+      const quantity = Math.max(1, Number(item.quantity) || 1);
+      const details = typeof item.details === 'string' ? item.details : '';
+      const subtotalMatch = details.match(/Subtotal do prato:\s*R\$\s*([\d.]+,\d{2})/i);
+      const catalogItem = catalogItems.find((candidate) =>
+        String(candidate.title || '').trim().toLocaleLowerCase('pt-BR')
+        === String(item.title || '').trim().toLocaleLowerCase('pt-BR'),
+      );
+      const subtotal = subtotalMatch
+        ? Number(subtotalMatch[1].replace(/\./g, '').replace(',', '.'))
+        : NaN;
+      const price = typeof item.price === 'number' && Number.isFinite(item.price)
+        ? item.price
+        : Number.isFinite(subtotal)
+          ? subtotal / quantity
+          : Number(catalogItem?.price) || 0;
+      const complementLine = details.split(/\r?\n/).find((line) => /^\s*Complementos:/i.test(line));
+      const complements = Array.isArray(item.complements)
+        ? item.complements
+        : complementLine
+          ? complementLine.replace(/^\s*Complementos:\s*/i, '').split(/\s+\+\s+/).filter(Boolean)
+          : [];
+      return {
+        title: String(item.title || 'Item').slice(0, 160),
+        quantity,
+        price,
+        complements,
+        details,
+      };
+    });
+    const customerAddress = payload.fulfillmentType === 'pickup'
+      ? `Retirada na loja${payload.pickupTime ? ` às ${payload.pickupTime}` : ''}`
+      : [
+        [payload.address, payload.number].filter(Boolean).join(', '),
+        payload.neighborhood,
+        payload.city,
+        payload.cep ? `CEP ${payload.cep}` : '',
+        payload.complement ? `Complemento: ${payload.complement}` : '',
+        payload.reference ? `Referência: ${payload.reference}` : '',
+      ].filter(Boolean).join(' - ');
 
     const order = new Order({
       orderCode,
+      code: '',
       receiptToken,
-      status: 'Novo',
+      status: 'aguardando_pagamento',
       customerName: payload.customerName,
       customerWhatsapp: payload.customerWhatsapp,
+      customerPhone: payload.customerPhone || payload.customerWhatsapp,
       customerEmail: payload.customerEmail,
+      customerAddress,
       fulfillmentType: payload.fulfillmentType,
       cep: payload.cep,
       address: payload.address,
@@ -1051,13 +1113,14 @@ app.post('/api/orders', async (req, res) => {
       selectedKitPrice: payload.selectedKitPrice,
       deliveryFee: payload.deliveryFee,
       totalPrice: payload.totalPrice,
+      total: payload.totalPrice,
       paymentMethod: payload.paymentMethod,
       observation: payload.observation,
       lowStockWarning: payload.lowStockWarning,
       orderAlert: payload.orderAlert,
       reservationId: payload.reservationId,
       reservationExpiresAt: payload.reservationExpiresAt,
-      items: payload.items || []
+      items
     });
 
     await order.save();
@@ -1072,53 +1135,191 @@ app.post('/api/orders', async (req, res) => {
   }
 });
 
-const ORDER_MANAGER_STATUSES = ['Novo', 'Em preparo', 'Pronto', 'Entregue'];
+const ORDER_MANAGER_STATUSES = ['novo', 'aceito', 'em_preparo', 'pronto', 'entregue'];
+const ORDER_MANAGER_LEGACY_STATUSES = ['Novo', 'Aceito', 'Em preparo', 'Pronto', 'Entregue'];
+const LEGACY_STATUS_BY_MANAGER_STATUS = {
+  novo: 'Novo',
+  aceito: 'Aceito',
+  em_preparo: 'Em preparo',
+  pronto: 'Pronto',
+  entregue: 'Entregue',
+};
+
+const normalizeOrderManagerStatus = (status) => {
+  const normalized = String(status || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (normalized === 'em_preparo') return 'em_preparo';
+  return ORDER_MANAGER_STATUSES.includes(normalized) ? normalized : '';
+};
+
+const managerOrderResponse = (order) => {
+  const plainOrder = typeof order.toObject === 'function' ? order.toObject() : order;
+  const customerAddress = plainOrder.customerAddress || [
+    [plainOrder.address, plainOrder.number].filter(Boolean).join(', '),
+    plainOrder.neighborhood,
+    plainOrder.city,
+  ].filter(Boolean).join(' - ');
+  const paymentMethod = plainOrder.paymentMethod === 'mercado_pago_credito' || plainOrder.paymentMethod === 'card'
+    ? 'cartao'
+    : plainOrder.paymentMethod === 'pix' || plainOrder.paymentMethod === 'mp-pix'
+      ? 'pix'
+      : plainOrder.paymentMethod;
+  return {
+    ...plainOrder,
+    _id: String(plainOrder._id),
+    code: plainOrder.code || '',
+    status: normalizeOrderManagerStatus(plainOrder.status),
+    customerPhone: plainOrder.customerPhone || plainOrder.customerWhatsapp || '',
+    customerAddress,
+    total: Number(plainOrder.total ?? plainOrder.totalPrice) || 0,
+    paymentMethod,
+    items: (plainOrder.items || []).map((item) => ({
+      ...item,
+      price: Number(item.price) || 0,
+      complements: Array.isArray(item.complements) ? item.complements : [],
+    })),
+  };
+};
+
+const assignOpenOrderCode = async (orderId, paymentMethod) => {
+  const order = await Order.findById(orderId);
+  if (!order) throw new Error('Pedido não encontrado para gerar código.');
+  if (['entregue', 'Entregue'].includes(order.status)) return order;
+
+  const updateApprovedOrder = async (code) => {
+    const fields = { code, status: 'novo' };
+    if (paymentMethod === 'pix' || paymentMethod === 'cartao') fields.paymentMethod = paymentMethod;
+    return Order.findByIdAndUpdate(orderId, { $set: fields }, { new: true, runValidators: true });
+  };
+  if (order.code) return updateApprovedOrder(order.code);
+
+  await OpenOrderCode.init();
+  const existingReservation = await OpenOrderCode.findOne({ orderId });
+  if (existingReservation) return updateApprovedOrder(existingReservation.code);
+
+  for (let attempt = 0; attempt < 9000; attempt += 1) {
+    const code = String(crypto.randomInt(1000, 10000));
+    try {
+      await OpenOrderCode.create({ code, orderId });
+    } catch (error) {
+      if (error?.code === 11000) {
+        const reservationForOrder = await OpenOrderCode.findOne({ orderId });
+        if (reservationForOrder) return updateApprovedOrder(reservationForOrder.code);
+        continue;
+      }
+      throw error;
+    }
+
+    try {
+      const updatedOrder = await updateApprovedOrder(code);
+      if (!updatedOrder) throw new Error('Pedido não encontrado ao atribuir código.');
+      return updatedOrder;
+    } catch (error) {
+      await OpenOrderCode.deleteOne({ code, orderId });
+      throw error;
+    }
+  }
+  throw new Error('Não há códigos de pedido disponíveis no momento.');
+};
+
+const normalizedRequestedOrderStatus = (status) => {
+  const normalized = String(status || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (normalized === 'em_preparo') return 'em_preparo';
+  return ORDER_MANAGER_STATUSES.includes(normalized) ? normalized : '';
+};
 
 app.get('/api/orders', async (req, res) => {
   if (!getAdminSession(req)) {
     return res.status(401).json({ error: 'Sessão administrativa inválida ou expirada.' });
   }
+  const requestedStatus = normalizedRequestedOrderStatus(req.query.status);
+  if (req.query.status && !requestedStatus) {
+    return res.status(400).json({ error: 'Filtro de status inválido.' });
+  }
   try {
-    const orders = await Order.find({ status: { $in: ORDER_MANAGER_STATUSES } })
-      .select('orderCode status customerName customerWhatsapp items totalPrice paymentMethod createdAt')
+    const allowedStatuses = requestedStatus
+      ? [requestedStatus, LEGACY_STATUS_BY_MANAGER_STATUS[requestedStatus]]
+      : [...ORDER_MANAGER_STATUSES, ...ORDER_MANAGER_LEGACY_STATUSES];
+    const orders = await Order.find({ status: { $in: allowedStatuses } })
+      .select('orderCode code status customerName customerWhatsapp customerPhone customerAddress address number neighborhood city cep complement reference fulfillmentType pickupTime items total totalPrice paymentMethod createdAt')
       .sort({ createdAt: -1 })
       .limit(150)
       .lean();
-    return res.json({ success: true, orders });
+    return res.json({ success: true, orders: orders.map(managerOrderResponse) });
   } catch (error) {
     console.error('Erro ao carregar pedidos do gestor:', error);
     return res.status(500).json({ error: 'Não foi possível carregar os pedidos.' });
   }
 });
 
-app.patch('/api/orders/:id/status', async (req, res) => {
+app.post('/api/orders/:id/accept', async (req, res) => {
   if (!getAdminSession(req)) {
     return res.status(401).json({ error: 'Sessão administrativa inválida ou expirada.' });
   }
-  const { status } = req.body || {};
-  if (!mongoose.isValidObjectId(req.params.id) || !ORDER_MANAGER_STATUSES.includes(status)) {
-    return res.status(400).json({ error: 'Pedido ou status inválido.' });
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    return res.status(400).json({ error: 'Pedido inválido.' });
+  }
+  try {
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ error: 'Pedido não encontrado.' });
+    if (normalizeOrderManagerStatus(order.status) !== 'novo') {
+      return res.status(409).json({ error: 'Somente pedidos novos podem ser aceitos.' });
+    }
+    const orderWithCode = order.code ? order : await assignOpenOrderCode(order._id, order.paymentMethod);
+    const acceptedOrder = await Order.findByIdAndUpdate(
+      orderWithCode._id,
+      { $set: { status: 'aceito' } },
+      { new: true },
+    ).lean();
+    if (!acceptedOrder) return res.status(404).json({ error: 'Pedido não encontrado.' });
+    return res.json({ success: true, order: managerOrderResponse(acceptedOrder) });
+  } catch (error) {
+    console.error('Erro ao aceitar pedido:', error);
+    return res.status(500).json({ error: 'Não foi possível aceitar o pedido.' });
+  }
+});
+
+const updateManagerOrderStatus = async (req, res) => {
+  if (!getAdminSession(req)) {
+    return res.status(401).json({ error: 'Sessão administrativa inválida ou expirada.' });
+  }
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    return res.status(400).json({ error: 'Pedido inválido.' });
+  }
+  const status = normalizedRequestedOrderStatus(req.body?.status);
+  if (!['em_preparo', 'pronto', 'entregue'].includes(status)) {
+    return res.status(400).json({ error: 'Status inválido.' });
   }
   try {
     const order = await Order.findByIdAndUpdate(
       req.params.id,
       { $set: { status } },
       { new: true, runValidators: true },
-    )
-      .select('orderCode status customerName customerWhatsapp items totalPrice paymentMethod createdAt')
-      .lean();
+    ).lean();
     if (!order) return res.status(404).json({ error: 'Pedido não encontrado.' });
-    return res.json({ success: true, order });
+    if (status === 'entregue') {
+      await OpenOrderCode.deleteOne({ orderId: order._id });
+    }
+    return res.json({ success: true, order: managerOrderResponse(order) });
   } catch (error) {
     console.error('Erro ao atualizar status do pedido:', error);
-    return res.status(500).json({ error: 'Não foi possível atualizar o status do pedido.' });
+    return res.status(500).json({ error: 'Não foi possível atualizar o pedido.' });
   }
+};
+
+app.post('/api/orders/:id/status', updateManagerOrderStatus);
+
+// Mantém compatibilidade com clientes antigos do gestor.
+app.patch('/api/orders/:id/status', async (req, res) => {
+  const status = normalizedRequestedOrderStatus(req.body?.status);
+  if (!status) return res.status(400).json({ error: 'Status inválido.' });
+  req.body.status = status;
+  return updateManagerOrderStatus(req, res);
 });
 
-const promoteOrderAfterApproval = async (orderId, status) => {
+const promoteOrderAfterApproval = async (orderId, status, paymentMethod) => {
   if (normalizeMercadoPagoStatus(status) !== 'approved' || !mongoose.isValidObjectId(orderId)) return;
   try {
-    await Order.findByIdAndUpdate(orderId, { $set: { status: 'Novo' } });
+    await assignOpenOrderCode(orderId, paymentMethod);
   } catch (error) {
     console.error('Pagamento aprovado, mas não foi possível enviar o pedido ao gestor:', error);
   }
@@ -1142,7 +1343,7 @@ app.post('/api/pagamento/pix', async (req, res) => {
       metadata: { order_id: String(validated.order._id) },
     }, crypto.createHash('sha256').update(`${validated.order.orderCode}:pix`).digest('hex'));
 
-    await promoteOrderAfterApproval(validated.order._id, payment.status);
+    await promoteOrderAfterApproval(validated.order._id, payment.status, 'pix');
     res.status(201).json({
       payment_id: payment.id,
       status: normalizeMercadoPagoStatus(payment.status),
@@ -1175,26 +1376,33 @@ app.post('/api/pagamento/cartao', async (req, res) => {
       return res.status(400).json({ error: 'Dados do cartão inválidos.' });
     }
     const normalizedCardBin = typeof cardBin === 'string' && /^\d{6}$/.test(cardBin) ? cardBin : '';
-    const fallbackPaymentMethodId = normalizedCardBin.startsWith('4')
-      ? 'visa'
-      : normalizedCardBin.startsWith('5')
-        ? 'master'
-        : undefined;
-    const normalizedPaymentMethodId = typeof paymentMethodId === 'string' ? paymentMethodId.trim().toLowerCase() : '';
-    const resolvedPaymentMethodId = ['visa', 'master'].includes(normalizedPaymentMethodId)
-      ? normalizedPaymentMethodId
+    const eloBin = /^(?:4011|4312|4389|4514|4576|5041|5067|5090|6277|6362|6504|6505|6516|6550)/.test(normalizedCardBin);
+    const fallbackPaymentMethodId = eloBin
+      ? 'elo'
+      : /^606282/.test(normalizedCardBin)
+        ? 'hipercard'
+        : /^3[47]/.test(normalizedCardBin)
+          ? 'amex'
+          : /^4/.test(normalizedCardBin)
+            ? 'visa'
+            : /^(?:5[1-5]|2[2-7])/.test(normalizedCardBin)
+              ? 'master'
+              : undefined;
+    const suppliedPaymentMethodId = typeof paymentMethodId === 'string'
+      ? paymentMethodId.trim().toLowerCase().replace('mastercard', 'master').replace('american_express', 'amex')
+      : '';
+    const knownPaymentMethods = ['visa', 'master', 'elo', 'hipercard', 'amex'];
+    const resolvedPaymentMethodId = knownPaymentMethods.includes(suppliedPaymentMethodId)
+      ? suppliedPaymentMethodId
       : fallbackPaymentMethodId;
-    if (!resolvedPaymentMethodId) {
-      return res.status(400).json({ error: 'Bandeira do cartão não identificada.' });
-    }
-    console.log(`Pagamento cartão recebido - bandeira: ${resolvedPaymentMethodId}, parcelas: ${installments}`);
+    console.log(`Pagamento cartão recebido - bandeira: ${resolvedPaymentMethodId || 'não identificada pelo app'}, parcelas: ${installments}`);
 
-    const payment = await requestMercadoPago('POST', {
+    const paymentPayload = {
       transaction_amount: validated.amount,
       token: cardToken,
       description: `Pedido PratoFit ${validated.order.orderCode}`,
       installments,
-      payment_method_id: resolvedPaymentMethodId,
+      ...(resolvedPaymentMethodId ? { payment_method_id: resolvedPaymentMethodId } : {}),
       external_reference: validated.order.orderCode,
       payer: {
         email: validated.email,
@@ -1202,9 +1410,14 @@ app.post('/api/pagamento/cartao', async (req, res) => {
       },
       ...(process.env.MP_WEBHOOK_URL ? { notification_url: process.env.MP_WEBHOOK_URL } : {}),
       metadata: { order_id: String(validated.order._id) },
-    }, crypto.createHash('sha256').update(`${validated.order.orderCode}:card`).digest('hex'));
+    };
+    const payment = await requestMercadoPago(
+      'POST',
+      paymentPayload,
+      crypto.createHash('sha256').update(`${validated.order.orderCode}:card`).digest('hex'),
+    );
 
-    await promoteOrderAfterApproval(validated.order._id, payment.status);
+    await promoteOrderAfterApproval(validated.order._id, payment.status, 'cartao');
     res.status(201).json({
       payment_id: payment.id,
       status: normalizeMercadoPagoStatus(payment.status),
@@ -1231,10 +1444,13 @@ app.get('/api/pagamento/status/:id', async (req, res) => {
 
     if (normalizeMercadoPagoStatus(paymentById.status) === 'approved' && paymentById.external_reference) {
       try {
-        await Order.findOneAndUpdate(
-          { orderCode: paymentById.external_reference },
-          { $set: { status: 'Novo' } },
-        );
+        const order = await Order.findOne({ orderCode: paymentById.external_reference }).select('_id');
+        const method = paymentById.payment_method_id === 'pix'
+          ? 'pix'
+          : paymentById.payment_type_id === 'credit_card'
+            ? 'cartao'
+            : undefined;
+        if (order) await promoteOrderAfterApproval(order._id, paymentById.status, method);
       } catch (error) {
         console.error('Pagamento aprovado, mas não foi possível enviar o pedido ao gestor:', error);
       }
