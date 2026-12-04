@@ -5,7 +5,7 @@ import { CartItem, KitDefinition } from '../types';
 import { DELIVERY_ZONES, PICKUP_INFO } from '../constants';
 import { ErpApiError, erpService, isErpConfigured, StockReservation } from '../services/erpService';
 import { HORARIO_ALMOCO, PRATOS_QUENTES } from '../data/ofertas';
-import { loadMercadoPagoSdk, tokenizeCard } from '../services/mercadoPagoSdk';
+import { detectCardBrand, detectCardBrandFromBin, loadMercadoPagoSdk, tokenizeCard } from '../services/mercadoPagoSdk';
 import { getApiUrl } from '../services/apiUrl';
 import PinInput from './PinInput';
 import {
@@ -158,6 +158,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [installments, setInstallments] = useState(1);
   const [sdkReady, setSdkReady] = useState(false);
   const [cardError, setCardError] = useState('');
+  const [cardBrandNotice, setCardBrandNotice] = useState('');
   const [paymentId, setPaymentId] = useState('');
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>('idle');
   const [paymentStatusDetail, setPaymentStatusDetail] = useState('');
@@ -344,6 +345,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
       setOrderCode('');
       setStockReservation(null);
       setCardError('');
+      setCardBrandNotice('');
       setPaymentPollError('');
       setName('');
       setWhatsapp('');
@@ -677,6 +679,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const choosePaymentMethod = (method: PaymentMethod) => {
     if (isSending || paymentStatus === 'pending' || paymentStatus === 'approved' || orderSent) return;
     setPaymentMethod(method);
+    setCardBrandNotice('');
     if (method === 'card') setSdkReady(false);
     setPaymentId('');
     setPaymentStatus('idle');
@@ -793,11 +796,30 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
     try {
       let cardToken: Awaited<ReturnType<typeof tokenizeCard>> | null = null;
       if (paymentMethod === 'card') {
-        const cardDigits = digitsOnly(cardNumber);
-        cardBin = cardDigits.slice(0, 6);
+        const numeroLimpo = digitsOnly(cardNumber);
+        cardBin = numeroLimpo.slice(0, 6);
+        const numeroMascarado = `${'*'.repeat(Math.max(0, numeroLimpo.length - 4))}${numeroLimpo.slice(-4)}`;
+        console.log('BIN para detectar:', cardBin, 'Numero limpo (mascarado):', numeroMascarado);
+        const manualBrand = detectCardBrandFromBin(cardBin);
+        let detectedBrand: string | null = null;
+        try {
+          detectedBrand = await detectCardBrand(MP_PUBLIC_KEY, cardBin);
+        } catch (detectionError) {
+          console.warn('Não foi possível consultar a bandeira no SDK; usando reconhecimento local.', detectionError);
+          detectedBrand = manualBrand;
+        }
+        if (manualBrand === 'master') detectedBrand = 'master';
+        else detectedBrand = detectedBrand || manualBrand;
+        if (!detectedBrand) {
+          setCardBrandNotice(`BIN ${cardBin}: Não consegui identificar a bandeira, mas vou tentar tokenizar mesmo assim.`);
+        } else {
+          setCardBrandNotice('');
+        }
+        console.log('BIN:', cardBin, 'Bandeira detectada:', detectedBrand);
+        console.log('Tentando tokenizar com bandeira:', detectedBrand, 'bin:', cardBin);
         try {
           cardToken = await tokenizeCard(MP_PUBLIC_KEY, {
-            cardNumber: cardDigits,
+            cardNumber: numeroLimpo,
             cardholderName: cardholderName.trim(),
             cardExpirationMonth: normalizedExpiryMonth,
             cardExpirationYear: normalizedExpiryYear,
@@ -814,9 +836,8 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
           setCardError(getTokenizationErrorMessage(details));
           return;
         }
-        const sdkMethodId = cardToken.payment_method_id?.toLowerCase();
-        const binFallback = cardBin.startsWith('4') ? 'visa' : cardBin.startsWith('5') ? 'master' : undefined;
-        paymentMethodId = sdkMethodId === 'visa' || sdkMethodId === 'master' ? sdkMethodId : binFallback;
+        const sdkMethodId = cardToken.payment_method_id?.toLowerCase().replace('mastercard', 'master').replace('american_express', 'amex');
+        paymentMethodId = manualBrand === 'master' ? 'master' : sdkMethodId || detectedBrand || undefined;
         console.log('Bandeira detectada:', paymentMethodId || null);
         setCardNumber('');
         setSecurityCode('');
@@ -1307,8 +1328,11 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 <h3 className="font-bold text-slate-800">Dados do cartão</h3>
                 <label className="block text-sm font-medium text-slate-700">
                   Número do cartão
-                  <input inputMode="numeric" autoComplete="off" value={cardNumber} onChange={(event) => setCardNumber(event.target.value)} className="mt-1 min-h-11 w-full rounded-lg border border-slate-300 px-3" placeholder="0000 0000 0000 0000" />
+                  <input inputMode="numeric" autoComplete="off" value={cardNumber} onChange={(event) => { setCardNumber(event.target.value); setCardBrandNotice(''); }} className="mt-1 min-h-11 w-full rounded-lg border border-slate-300 px-3" placeholder="0000 0000 0000 0000" />
                 </label>
+                {detectCardBrandFromBin(digitsOnly(cardNumber)) === 'master' && (
+                  <p className="-mt-2 text-sm font-medium text-slate-600">Mastercard</p>
+                )}
                 <label className="block text-sm font-medium text-slate-700">
                   Nome impresso no cartão
                   <input autoComplete="off" value={cardholderName} onChange={(event) => setCardholderName(event.target.value)} className="mt-1 min-h-11 w-full rounded-lg border border-slate-300 px-3" />
@@ -1349,6 +1373,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 </label>
                 {!sdkReady && !cardError && <p className="text-sm text-slate-500">Carregando pagamento seguro...</p>}
                 {cardError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{cardError}</p>}
+                {cardBrandNotice && <p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">{cardBrandNotice}</p>}
                 <p className="text-xs text-slate-500">Os dados são tokenizados pelo Mercado Pago; o número e o CVV não são enviados ao nosso servidor.</p>
                 <p className="text-xs text-slate-600">Por segurança, somente a bandeira e os últimos 4 dígitos do cartão aprovado podem ficar salvos. O número completo, a validade, o CVV e o token não são armazenados. Você digitará o CVV em cada compra.</p>
               </section>
