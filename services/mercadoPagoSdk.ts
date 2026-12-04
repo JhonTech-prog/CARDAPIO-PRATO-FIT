@@ -106,12 +106,45 @@ export const detectCardBrand = async (publicKey: string, bin: string): Promise<s
 export const tokenizeCard = async (
   publicKey: string,
   card: CardTokenData,
+  paymentMethodId?: string | null,
 ): Promise<MercadoPagoCardToken> => {
   await loadMercadoPagoSdk();
   if (!window.MercadoPago) {
     throw new Error('SDK do Mercado Pago indisponível.');
   }
 
+  console.log('Public Key usada:', publicKey ? `${publicKey.slice(0, 12)}...` : '(vazia)');
+  console.log('Payload token:', {
+    cardholderName: card.cardholderName,
+    expirationMonth: card.cardExpirationMonth,
+    expirationYear: card.cardExpirationYear,
+    identificationType: card.identificationType,
+    identificationNumber: card.identificationNumber.replace(/\d(?=\d{2})/g, '*'),
+    payment_method_id: paymentMethodId ?? null,
+  });
+
   const mercadoPago = new window.MercadoPago(publicKey, { locale: 'pt-BR' });
-  return mercadoPago.createCardToken(card);
+  try {
+    const token = await mercadoPago.createCardToken(card);
+    if (!token || typeof token.id !== 'string' || !token.id.trim()) {
+      throw new Error('O SDK retornou uma resposta sem identificador de token.');
+    }
+    return token;
+  } catch (error) {
+    const errorForLog = error instanceof Error
+      ? {
+          ...error,
+          name: error.name,
+          message: error.message,
+          cause: (error as Error & { cause?: unknown }).cause,
+          stack: error.stack,
+        }
+      : error;
+    try {
+      console.error('Erro createCardToken completo:', JSON.stringify(errorForLog, null, 2));
+    } catch {
+      console.error('Erro createCardToken completo:', error);
+    }
+    throw error;
+  }
 };

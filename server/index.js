@@ -1369,12 +1369,18 @@ app.post('/api/pagamento/cartao', async (req, res) => {
       total,
       cliente,
     } = req.body;
-    const validated = await validatePaymentRequest(pedido, total, cliente);
     const installments = Number(parcelas);
 
-    if (typeof cardToken !== 'string' || !cardToken || !['1', '2', '3'].includes(String(installments))) {
+    if (typeof cardToken !== 'string' || !cardToken.trim()) {
+      return res.status(400).json({
+        error: 'Token do cartão não gerado',
+        detail: 'O token do Mercado Pago não foi recebido. Gere um token válido antes de enviar o pagamento.',
+      });
+    }
+    if (!['1', '2', '3'].includes(String(installments))) {
       return res.status(400).json({ error: 'Dados do cartão inválidos.' });
     }
+    const validated = await validatePaymentRequest(pedido, total, cliente);
     const normalizedCardBin = typeof cardBin === 'string' && /^\d{6}$/.test(cardBin) ? cardBin : '';
     const eloBin = /^(?:4011|4312|4389|4514|4576|5041|5067|5090|6277|6362|6504|6505|6516|6550)/.test(normalizedCardBin);
     const fallbackPaymentMethodId = eloBin

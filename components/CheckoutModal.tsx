@@ -92,24 +92,20 @@ const getTokenizationErrorDetails = (error: unknown): TokenizationErrorDetail[] 
   });
 };
 
-const getTokenizationErrorMessage = (details: TokenizationErrorDetail[]) => {
-  const errorText = details.map(({ code, description }) => `${code} ${description}`).join(' ').toLowerCase();
-  if (/invalid_card_number|card.?number|n[uú]mero.*cart[aã]o/.test(errorText) || /\b205\b/.test(errorText)) {
-    return 'O Mercado Pago não aceitou o número do cartão. Confira os dígitos e tente novamente.';
+const getSdkErrorMessage = (error: unknown) => {
+  const details = getTokenizationErrorDetails(error)
+    .map(({ code, description }) => [code, description].filter(Boolean).join(': '))
+    .filter(Boolean);
+  if (error instanceof Error) {
+    const cause = (error as Error & { cause?: unknown }).cause;
+    const causeMessage = cause instanceof Error
+      ? cause.message
+      : typeof cause === 'string'
+        ? cause
+        : '';
+    return [error.message, causeMessage, ...details].filter(Boolean).join(' - ') || 'Erro desconhecido do SDK.';
   }
-  if (/invalid_expir|invalid_expiry|expiration|expiry|validade/.test(errorText) || /\b208\b|\b209\b/.test(errorText)) {
-    return 'O Mercado Pago não aceitou a validade. Confira o mês e o ano do cartão.';
-  }
-  if (/invalid_cpf|identification_number|identification.*number|\bcpf\b/.test(errorText) || /\b213\b/.test(errorText)) {
-    return 'O Mercado Pago não aceitou o CPF. Confira os 11 dígitos do titular.';
-  }
-  if (/invalid_security_code|security.?code|\bcvv\b/.test(errorText) || /\b224\b/.test(errorText)) {
-    return 'O Mercado Pago não aceitou o CVV. Confira o código de segurança.';
-  }
-  if (/cardholder|card.?holder|holder.?name/.test(errorText) || /\b221\b/.test(errorText)) {
-    return 'Confira o nome impresso no cartão.';
-  }
-  return 'O Mercado Pago não conseguiu validar o cartão. Confira os dados e tente novamente.';
+  return details.join(' - ') || 'Erro desconhecido do SDK.';
 };
 
 const readApiResponse = async <T,>(response: Response): Promise<T> => {
@@ -817,23 +813,24 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
         }
         console.log('BIN:', cardBin, 'Bandeira detectada:', detectedBrand);
         console.log('Tentando tokenizar com bandeira:', detectedBrand, 'bin:', cardBin);
+        const cardholderNameForToken = cardholderName.trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
         try {
           cardToken = await tokenizeCard(MP_PUBLIC_KEY, {
             cardNumber: numeroLimpo,
-            cardholderName: cardholderName.trim(),
+            cardholderName: cardholderNameForToken,
             cardExpirationMonth: normalizedExpiryMonth,
             cardExpirationYear: normalizedExpiryYear,
             securityCode: digitsOnly(securityCode),
             identificationType: 'CPF',
             identificationNumber: digitsOnly(cpf),
-          });
+          }, manualBrand === 'master' ? 'master' : detectedBrand);
         } catch (tokenError) {
           const details = getTokenizationErrorDetails(tokenError);
           console.error('Erro real de tokenização do Mercado Pago:', details.length ? details : [{
             code: '',
             description: tokenError instanceof Error ? tokenError.message : 'O SDK não retornou detalhes do erro.',
           }]);
-          setCardError(getTokenizationErrorMessage(details));
+          setCardError(`Token não gerado: ${getSdkErrorMessage(tokenError)}`);
           return;
         }
         const sdkMethodId = cardToken.payment_method_id?.toLowerCase().replace('mastercard', 'master').replace('american_express', 'amex');
@@ -903,6 +900,10 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
           payment_method_id: paymentMethodId,
           parcelas: getInstallmentOptions(totalPrice).includes(installments) ? installments : 1,
         };
+      if (paymentMethod === 'card' && (!cardToken?.id || !cardToken.id.trim())) {
+        setCardError('Token não gerado: o SDK do Mercado Pago não retornou um identificador de token.');
+        return;
+      }
       const paymentResponse = await fetch(`${API_URL}/api/pagamento/${paymentEndpoint}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
