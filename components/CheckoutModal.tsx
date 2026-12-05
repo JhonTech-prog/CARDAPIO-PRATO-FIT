@@ -904,22 +904,23 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
         setCardError('Token não gerado: o SDK do Mercado Pago não retornou um identificador de token.');
         return;
       }
+      const body = paymentRequest;
+      console.log('Chaves enviadas ao backend:', Object.keys(body));
       if (paymentMethod === 'card') {
         const token = cardToken?.id;
         console.log('Enviando ao backend:', JSON.stringify({
-          token: token ? '[REDACTED]' : null,
+          token_cartao: token ? '[REDACTED]' : null,
           payment_method_id: paymentMethodId,
-          installments: getInstallmentOptions(totalPrice).includes(installments) ? installments : 1,
+          parcelas: getInstallmentOptions(totalPrice).includes(installments) ? installments : 1,
           total: totalPrice,
           temToken: Boolean(token),
           tokenLength: token?.length ?? 0,
-          campoToken: 'token_cartao',
         }));
       }
       const paymentResponse = await fetch(`${API_URL}/api/pagamento/${paymentEndpoint}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(paymentRequest),
+        body: JSON.stringify(body),
       });
       const payment = await readApiResponse<PaymentResponse>(paymentResponse);
       if (!payment.payment_id) throw new Error('O Mercado Pago não retornou o identificador do pagamento.');
