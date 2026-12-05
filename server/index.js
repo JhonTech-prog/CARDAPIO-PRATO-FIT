@@ -1360,6 +1360,13 @@ app.post('/api/pagamento/pix', async (req, res) => {
 // POST - Tokenizar o cartão no frontend e criar o pagamento com o token
 app.post('/api/pagamento/cartao', async (req, res) => {
   try {
+    const requestBody = req.body && typeof req.body === 'object' ? req.body : {};
+    console.log('Backend recebeu:', {
+      keys: Object.keys(requestBody),
+      temToken: Boolean(requestBody.token),
+      temCardToken: Boolean(requestBody.cardToken),
+      temTokenCartao: Boolean(requestBody.token_cartao),
+    });
     const {
       token_cartao: cardToken,
       payment_method_id: paymentMethodId,
@@ -1368,7 +1375,7 @@ app.post('/api/pagamento/cartao', async (req, res) => {
       pedido,
       total,
       cliente,
-    } = req.body;
+    } = requestBody;
     const installments = Number(parcelas);
 
     if (typeof cardToken !== 'string' || !cardToken.trim()) {

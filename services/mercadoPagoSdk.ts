@@ -7,7 +7,6 @@ export interface MercadoPagoCardToken {
 
 interface MercadoPagoCardTokenResponse {
   id?: string;
-  token?: string;
   payment_method_id?: string | null;
   issuer_id?: string | number;
   error?: unknown;
@@ -150,9 +149,7 @@ export const tokenizeCard = async (
 
     const tokenValue = typeof response?.id === 'string' && response.id.trim()
       ? response.id
-      : typeof response?.token === 'string' && response.token.trim()
-        ? response.token
-        : '';
+      : '';
     if (!tokenValue) {
       const sdkError = response?.error;
       const sdkCause = response?.cause;
