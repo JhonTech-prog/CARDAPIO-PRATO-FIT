@@ -770,7 +770,7 @@ const CheckoutModal: React.FC<CheckoutModalProps> = ({
         return;
       }
       normalizedExpiryMonth = String(month).padStart(2, '0');
-      normalizedExpiryYear = String(year % 100).padStart(2, '0');
+      normalizedExpiryYear = String(year);
     }
 
     setIsSending(true);

@@ -1,7 +1,17 @@
 export interface MercadoPagoCardToken {
   id: string;
+  token?: string;
   payment_method_id?: string | null;
   issuer_id?: string | number;
+}
+
+interface MercadoPagoCardTokenResponse {
+  id?: string;
+  token?: string;
+  payment_method_id?: string | null;
+  issuer_id?: string | number;
+  error?: unknown;
+  cause?: unknown;
 }
 
 interface CardTokenData {
@@ -15,7 +25,7 @@ interface CardTokenData {
 }
 
 interface MercadoPagoClient {
-  createCardToken(data: CardTokenData): Promise<MercadoPagoCardToken>;
+  createCardToken(data: CardTokenData): Promise<MercadoPagoCardTokenResponse | null | void>;
   getPaymentMethod?(data: { bin: string }): Promise<MercadoPagoPaymentMethod | null>;
   getPaymentMethods?(data: { bin: string }): Promise<{ results?: MercadoPagoPaymentMethod[] }>;
 }
@@ -125,11 +135,41 @@ export const tokenizeCard = async (
 
   const mercadoPago = new window.MercadoPago(publicKey, { locale: 'pt-BR' });
   try {
-    const token = await mercadoPago.createCardToken(card);
-    if (!token || typeof token.id !== 'string' || !token.id.trim()) {
-      throw new Error('O SDK retornou uma resposta sem identificador de token.');
+    const result = await mercadoPago.createCardToken(card);
+    const response = result && typeof result === 'object' ? result : null;
+    try {
+      console.log('Retorno createCardToken:', JSON.stringify(result, (key, value) => {
+        if (typeof value === 'string' && ['id', 'token', 'cardNumber', 'securityCode', 'identificationNumber', 'identification_number', 'cardholderName', 'name'].includes(key)) {
+          return '[REDACTED]';
+        }
+        return value;
+      }, 2));
+    } catch {
+      console.log('Retorno createCardToken: resposta não serializável');
     }
-    return token;
+
+    const tokenValue = typeof response?.id === 'string' && response.id.trim()
+      ? response.id
+      : typeof response?.token === 'string' && response.token.trim()
+        ? response.token
+        : '';
+    if (!tokenValue) {
+      const sdkError = response?.error;
+      const sdkCause = response?.cause;
+      const sdkErrorMessage = sdkError instanceof Error
+        ? sdkError.message
+        : typeof sdkError === 'string'
+          ? sdkError
+          : sdkError && typeof sdkError === 'object' && 'message' in sdkError && typeof sdkError.message === 'string'
+            ? sdkError.message
+            : sdkCause instanceof Error
+              ? sdkCause.message
+              : typeof sdkCause === 'string'
+                ? sdkCause
+                : '';
+      throw new Error(sdkErrorMessage || 'O SDK retornou uma resposta sem identificador de token.');
+    }
+    return { ...(response ?? {}), id: tokenValue };
   } catch (error) {
     const errorForLog = error instanceof Error
       ? {
